@@ -98,6 +98,11 @@ class VectorKVault:
         return self._handle.native
 
     @property
+    def _native(self):
+        """The native object, or None after ``close()``."""
+        return None if self._handle.closed else self._handle.native
+
+    @property
     def closed(self) -> bool:
         return self._handle.closed
 

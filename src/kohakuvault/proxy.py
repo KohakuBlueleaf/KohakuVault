@@ -297,6 +297,11 @@ class KVault(Mapping):
         return self._handle.closed
 
     @property
+    def _inner(self) -> Optional[_KVault]:
+        """The native object, or None after ``close()``."""
+        return self._handle.native
+
+    @property
     def closed(self) -> bool:
         return self._handle.closed
 

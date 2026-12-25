@@ -86,13 +86,24 @@ class TextVault:
             return _TextVault(path, table, columns, read_only, words, compress, native)
 
         self._handle = Handle(os.fspath(path), make)
+        self._let_go = False
         self.path = path
         self.table = table
         self._columns = columns or ["content"]
 
     @property
     def _vault(self):
+        if self._let_go:
+            raise AttributeError("_vault")
         return self._handle.native
+
+    @_vault.deleter
+    def _vault(self):
+        """Close; programs written for a version without ``close()`` delete the name."""
+        if self._let_go:
+            raise AttributeError("_vault")
+        self.close()
+        self._let_go = True
 
     @property
     def columns(self) -> List[str]:
@@ -116,7 +127,7 @@ class TextVault:
     def close(self) -> None:
         """Let go of the file; every write is committed before it returns."""
         self._handle.closed = True
-        self._vault.close()
+        self._handle.native.close()
 
     def __enter__(self):
         return self
