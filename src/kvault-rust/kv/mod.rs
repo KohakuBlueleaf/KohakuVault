@@ -178,6 +178,11 @@ impl _KVault {
         self.values.has_headers()
     }
 
+    /// Encode values as `other` does
+    fn take_settings(&self, other: PyRef<'_, Self>) {
+        self.values.take_over(&other.values);
+    }
+
     /// Whether new values are compressed
     fn compresses(&self) -> bool {
         self.values.compresses()
@@ -249,17 +254,6 @@ impl _KVault {
         self.check_stream_reentry()?;
         Ok(py.allow_threads(|| -> Result<(), VaultError> {
             if self.closed.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if self
-                .slot
-                .lock()
-                .as_ref()
-                .is_some_and(|opening| !opening.is_ours())
-            {
-                // A copy made by a fork: what waits here belongs to the other process.
-                self.closed.store(true, Ordering::Release);
-                self.slot.lock().take();
                 return Ok(());
             }
             let close = |cache: &mut Option<KvCache>| {

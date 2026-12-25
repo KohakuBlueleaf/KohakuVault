@@ -105,10 +105,7 @@ async def test_native_wait_releases_gil(tmp_path, operation):
         await asyncio.wait_for(child.communicate(), timeout=5)
         if operation == "open" and outcomes and isinstance(outcomes[0], KVault):
             outcomes[0].close()
-        if operation == "fts":
-            del vault._vault
-        else:
-            vault.close()
+        vault.close()
 
 
 def test_concurrent_cache_pressure_preserves_every_acknowledged_write(tmp_path):

@@ -15,6 +15,7 @@ import os
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from ._kvault import _TextVault
+from .forked import Handle
 import kohakuvault.errors as E
 
 TextInput = Union[str, Dict[str, str]]
@@ -78,14 +79,20 @@ class TextVault:
         compress: Optional[bool] = None,
         _vault=None,
     ):
-        native = None if _vault is None else _vault._native
-        self._vault = _TextVault(
-            os.fspath(path), table, columns, read_only, words, compress, native
-        )
+        shared = None if _vault is None else _vault._shared
+
+        def make(path):
+            native = None if shared is None else shared.ready()
+            return _TextVault(path, table, columns, read_only, words, compress, native)
+
+        self._handle = Handle(os.fspath(path), make)
         self.path = path
         self.table = table
         self._columns = columns or ["content"]
-        self._closed = False
+
+    @property
+    def _vault(self):
+        return self._handle.native
 
     @property
     def columns(self) -> List[str]:
@@ -104,11 +111,11 @@ class TextVault:
 
     @property
     def closed(self) -> bool:
-        return self._closed
+        return self._handle.closed
 
     def close(self) -> None:
         """Let go of the file; every write is committed before it returns."""
-        self._closed = True
+        self._handle.closed = True
         self._vault.close()
 
     def __enter__(self):

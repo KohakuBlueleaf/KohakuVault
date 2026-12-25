@@ -14,9 +14,10 @@ from contextlib import contextmanager
 import numpy as np
 
 from . import errors as E
-from ._kvault import _ColumnVault, _Vault
+from ._kvault import _ColumnVault
 from .batch import Batch
 from .column_codec import ColumnCodec
+from .forked import Handle, check_generation, generation, remember
 
 
 def parse_dtype(dtype: str) -> tuple[str, int, bool]:
@@ -24,14 +25,23 @@ def parse_dtype(dtype: str) -> tuple[str, int, bool]:
     return dtype, codec.elem_size, codec.elem_size == 0
 
 
-class _ColumnState:
+class _ColumnState(Handle):
     """Shared lifetime state without a vault/column reference cycle."""
 
-    def __init__(self, read_only: bool):
-        self.closed = False
-        self.closing = False
+    def __init__(self, path: str, make, read_only: bool):
         self.read_only = read_only
+        self._begin()
+        super().__init__(path, make)
+
+    def _begin(self) -> None:
+        self.closing = False
         self.error = None
+        self.lock = threading.Lock()
+        self.generation = generation()
+
+    def _start_anew(self) -> None:
+        self._begin()
+        super()._start_anew()
 
     def _check_open(self) -> None:
         if self.closed:
@@ -53,13 +63,16 @@ class Column(MutableSequence):
 
     def __init__(self, vault, col_id, name: str, codec: ColumnCodec, block_bytes: int):
         self._vault = vault._state
-        self._inner = vault._inner
         self._col_id = col_id
         self._name = name
         self._codec = codec
         self._dtype = codec.dtype
         self._elem_size = codec.elem_size
         self._block_bytes = block_bytes
+        self._begin()
+
+    def _begin(self) -> None:
+        """Without rows that wait; those of a parent process are not of this one."""
         self._lock = threading.RLock()
         self._cache_enabled = False
         self._cap_bytes = 0
@@ -69,17 +82,28 @@ class Column(MutableSequence):
         self._pending_rows = 0
         # How often rows went from the buffer to the file, or back.
         self._moves = 0
+        # Last, because other threads go on once it is right.
+        self._generation = self._vault.generation
+
+    def _begin_anew(self) -> None:
+        with self._vault.lock:
+            if self._generation != self._vault.generation:
+                self._begin()
 
     @property
     def name(self) -> str:
         return self._name
 
     def _check_open(self) -> None:
+        if self._generation != self._vault.generation:
+            self._begin_anew()
         self._vault._check_open()
         if self._col_id.is_gone():
             raise E.NotFound(self._name)
 
     def _check_writable(self) -> None:
+        if self._generation != self._vault.generation:
+            self._begin_anew()
         self._vault._check_writable()
         if self._col_id.is_gone():
             raise E.NotFound(self._name)
@@ -93,7 +117,7 @@ class Column(MutableSequence):
         while True:
             moves = self._moves
             # Asked before the lock is taken: whoever has the file waits for that lock.
-            length = self._inner.length(self._col_id)
+            length = self._vault.native.length(self._col_id)
             with self._lock:
                 if self._moves == moves:
                     return length + self._pending_rows
@@ -121,14 +145,14 @@ class Column(MutableSequence):
         self._read_ready()
         if not self._elem_size:
             raise TypeError("Use read_buffers() for variable-width columns")
-        return self._inner.read_fixed(self._col_id, start, count)
+        return self._vault.native.read_fixed(self._col_id, start, count)
 
     def read_buffers(self, start: int = 0, count: int | None = None) -> tuple[bytes, np.ndarray]:
         """Read variable-width payload and u64 offsets in one snapshot."""
         self._read_ready()
         if self._elem_size:
             raise TypeError("Use read_buffer() for fixed-width columns")
-        payload, offsets = self._inner.read_variable(self._col_id, start, count)
+        payload, offsets = self._vault.native.read_variable(self._col_id, start, count)
         return payload, np.frombuffer(offsets, dtype="<u8")
 
     def read_array(
@@ -140,8 +164,10 @@ class Column(MutableSequence):
     def read(self, start: int = 0, count: int | None = None) -> list:
         self._read_ready()
         if self._elem_size:
-            return self._codec.unpack_fixed(self._inner.read_fixed(self._col_id, start, count))
-        payload, offsets = self._inner.read_variable(self._col_id, start, count)
+            return self._codec.unpack_fixed(
+                self._vault.native.read_fixed(self._col_id, start, count)
+            )
+        payload, offsets = self._vault.native.read_variable(self._col_id, start, count)
         return self._codec.unpack_variable(payload, offsets)
 
     def __getitem__(self, key):
@@ -159,7 +185,7 @@ class Column(MutableSequence):
         if not self._elem_size:
             # Variable-width gathers remain a convenience path.
             return [self[index] for index in indices]
-        data = self._inner.take_fixed(self._col_id, indices)
+        data = self._vault.native.take_fixed(self._col_id, indices)
         if as_array and self._codec.numpy_dtype is not None:
             return self._codec.array(data)
         return self._codec.unpack_fixed(data)
@@ -184,22 +210,27 @@ class Column(MutableSequence):
         length = len(self)
         start, stop, _ = slice(start, stop).indices(length)
 
+        begun = generation()
         for offset in range(start, stop, batch_size):
             count = min(batch_size, stop - offset)
             if as_array and self._codec.numpy_dtype is not None:
                 yield self.read_array(offset, count)
             else:
                 yield self.read(offset, count)
+            check_generation(begun)
 
     def __iter__(self) -> Iterator:
+        begun = generation()
         for batch in self.iter_batches(as_array=False):
-            yield from batch
+            for value in batch:
+                yield value
+                check_generation(begun)
 
     def _commit(self, payload: bytes, offsets: bytes | None) -> None:
         if self._elem_size:
-            self._inner.append_fixed(self._col_id, payload)
+            self._vault.native.append_fixed(self._col_id, payload)
         else:
-            self._inner.append_variable(self._col_id, payload, offsets)
+            self._vault.native.append_variable(self._col_id, payload, offsets)
 
     @contextmanager
     def _writing(self):
@@ -209,7 +240,7 @@ class Column(MutableSequence):
         nobody waits for the file while holding the column.
         """
         self._check_writable()
-        with Batch(self._inner) as batch, self._lock:
+        with Batch(self._vault) as batch, self._lock:
             self._check_writable()
             yield
             batch.commit()
@@ -233,7 +264,7 @@ class Column(MutableSequence):
     def _queue(self, payload: bytes, offsets: bytes | None, count: int) -> None:
         cost = len(payload) + (count * 8 if offsets is not None else 0)
         # What a batch writes is taken back with it, so it does not wait here.
-        if self._cache_enabled and cost <= self._cap_bytes and not self._inner.in_batch():
+        if self._cache_enabled and cost <= self._cap_bytes and not self._vault.native.in_batch():
             self._let_wait(payload, offsets, count, cost)
             return
         with self._lock:
@@ -268,14 +299,14 @@ class Column(MutableSequence):
                     full = self._keep(payload, offsets, count)
                     break
             # Nobody waits for a batch of somebody else while there is room.
-            if not fits or not self._inner.has_batch_elsewhere():
+            if not fits or not self._vault.native.has_batch_elsewhere():
                 try:
                     self.flush_cache()
                 except E.DatabaseBusy:
                     if not fits:
                         raise
             flushed = True
-        if full and not flushed and not self._inner.has_batch_elsewhere():
+        if full and not flushed and not self._vault.native.has_batch_elsewhere():
             try:
                 self.flush_cache()
             except Exception:
@@ -317,7 +348,7 @@ class Column(MutableSequence):
 
             if self._elem_size:
                 payload, _, _ = self._codec.pack_batch(values)
-                self._inner.overwrite_fixed(self._col_id, start, payload)
+                self._vault.native.overwrite_fixed(self._col_id, start, payload)
             else:
                 current = self.read()
                 current[start:stop] = values
@@ -326,9 +357,9 @@ class Column(MutableSequence):
     def _replace(self, values) -> None:
         payload, offsets, _ = self._codec.pack_batch(values)
         if self._elem_size:
-            self._inner.replace_fixed(self._col_id, payload)
+            self._vault.native.replace_fixed(self._col_id, payload)
         else:
-            self._inner.replace_variable(self._col_id, payload, offsets)
+            self._vault.native.replace_variable(self._col_id, payload, offsets)
 
     def __delitem__(self, key) -> None:
         with self._writing():
@@ -347,7 +378,7 @@ class Column(MutableSequence):
     def clear(self) -> None:
         with self._writing():
             self.flush_cache()
-            self._inner.clear(self._col_id)
+            self._vault.native.clear(self._col_id)
 
     def enable_cache(self, cap_bytes: int = 8 << 20, flush_threshold: int | None = None) -> None:
         self._check_writable()
@@ -364,8 +395,8 @@ class Column(MutableSequence):
         with self._lock:
             if not self._pending_rows:
                 return 0
-        nested = self._inner.in_batch()
-        with Batch(self._inner) as batch, self._lock:
+        nested = self._vault.native.in_batch()
+        with Batch(self._vault) as batch, self._lock:
             if not self._pending_rows:
                 return 0
             size, rows = self._buffer_bytes(), self._pending_rows
@@ -374,7 +405,7 @@ class Column(MutableSequence):
             self._commit(payload, offsets)
             flushed = threading.Event()
             if nested:
-                self._inner.when_undone(
+                self._vault.native.when_undone(
                     lambda: self._put_back(payload, offsets, rows) if flushed.is_set() else None
                 )
             batch.commit()
@@ -425,7 +456,7 @@ class Column(MutableSequence):
 
     def storage_info(self) -> dict[str, int]:
         self._read_ready()
-        blocks, used, capacity = self._inner.storage_info(self._col_id)
+        blocks, used, capacity = self._vault.native.storage_info(self._col_id)
         return {"blocks": blocks, "payload_bytes": used, "capacity_bytes": capacity}
 
     def __repr__(self) -> str:
@@ -445,7 +476,7 @@ _open_vaults = weakref.WeakSet()
 @atexit.register
 def _flush_open_vaults() -> None:
     for vault in list(_open_vaults):
-        if vault._closed or vault._process != os.getpid():
+        if vault._closed:
             continue
         try:
             vault._stop_worker()
@@ -482,24 +513,32 @@ class ColumnVault:
 
         source = getattr(kvault_or_path, "_path", kvault_or_path)
         self._path = os.fspath(source)
-        native = getattr(kvault_or_path, "_native", None)
-        if isinstance(native, _Vault):
+        shared = getattr(kvault_or_path, "_shared", None)
+        if shared is not None:
             read_only = kvault_or_path._read_only
-            self._inner = _ColumnVault(self._path, read_only, native)
-        else:
-            self._inner = _ColumnVault(self._path, read_only)
+
+        def make(path):
+            return _ColumnVault(path, read_only, None if shared is None else shared.ready())
+
         self._block_bytes = block_bytes
         self._read_only = read_only
-        self._state = _ColumnState(read_only)
-        self._process = os.getpid()
         self._columns = {}
         self._deletions = 0
+        self._start_anew()
+        self._state = _ColumnState(self._path, make, read_only)
+        _open_vaults.add(self)
+        remember(self)
+
+    def _start_anew(self) -> None:
         self._lock = threading.RLock()
         self._cache_config = None
         self._pause_flush = 0
         self._daemon_stop = threading.Event()
         self._daemon_thread = None
-        _open_vaults.add(self)
+
+    @property
+    def _inner(self):
+        return self._state.native
 
     @property
     def _closed(self) -> bool:
@@ -587,7 +626,7 @@ class ColumnVault:
 
     def delete_column(self, name: str) -> bool:
         self._check_writable()
-        with Batch(self._inner), self._lock:
+        with Batch(self._state), self._lock:
             column = self._columns.get(name)
             there = column is not None and not column._col_id.is_gone()
             if there:
@@ -720,8 +759,7 @@ class ColumnVault:
         self._state.closing = True
         try:
             self._stop_worker()
-            # What a fork has copied waits in the other process.
-            if not discard and self._process == os.getpid():
+            if not discard:
                 self.flush_cache()
             self._inner.close()
             self._state.closed = True

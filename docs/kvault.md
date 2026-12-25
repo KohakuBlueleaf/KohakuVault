@@ -74,7 +74,7 @@ Wrappers from `kohakuvault.wrappers` are only needed when you must override the 
 | Key types | `bytes` or `str` (UTF-8 encoded) |
 | Value types | Any auto-packable Python object, bytes-like objects, file-like streams |
 | Chunk size | `chunk_size` arg (1 MiB default) controls stream batch size |
-| SQLite PRAGMAs | WAL on, 32 KiB page size, 256 MiB mmap, cache 100 MB by default |
+| SQLite PRAGMAs | WAL on, 32 KiB page size, 256 MiB mmap ([off for a drive that can go away](vault.md#reading-through-mapped-memory)), cache 100 MB by default |
 
 ## Native bulk operations
 

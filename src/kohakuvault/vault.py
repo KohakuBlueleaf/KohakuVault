@@ -8,6 +8,7 @@ from . import errors as E
 from ._kvault import _Vault
 from .batch import Batch
 from .column_proxy import ColumnVault
+from .forked import Handle, remember
 from .proxy import KVault, PathLike
 from .text_proxy import TextVault
 from .vector_proxy import VectorKVault
@@ -70,23 +71,29 @@ class Vault:
     ):
         self._path = os.fspath(path)
         self._read_only = read_only
-        self._lock = threading.RLock()
         self._tables: Dict[tuple, Any] = {}
+        self._start_anew()
+
+        def make(path):
+            return _Vault(
+                path,
+                read_only,
+                enable_wal,
+                page_size,
+                cache_kb,
+                mmap_size,
+                reader_cache_kb,
+                reader_idle_limit,
+                busy_seconds,
+            )
+
+        # Its tables have it as well, and not this object.
+        self._shared = _mapped(Handle, self._path, make)
+        remember(self)
+
+    def _start_anew(self) -> None:
+        self._lock = threading.RLock()
         self._cache = None
-        self._closed = False
-        self._process = os.getpid()
-        self._native = _mapped(
-            _Vault,
-            self._path,
-            read_only,
-            enable_wal,
-            page_size,
-            cache_kb,
-            mmap_size,
-            reader_cache_kb,
-            reader_idle_limit,
-            busy_seconds,
-        )
 
     @property
     def path(self) -> str:
@@ -94,14 +101,14 @@ class Vault:
 
     @property
     def closed(self) -> bool:
-        return self._closed
+        return self._shared.closed
 
     # Tables
 
     def _table(self, kind: str, name: str, make: Callable, wishes: Dict[str, Any]):
         """The open table, or a new one; asking again gives the same object."""
         with self._lock:
-            if self._closed:
+            if self.closed:
                 raise ValueError("Vault is closed")
             table = self._tables.get((kind, name.lower()))
             if table is not None and not table.closed:
@@ -189,11 +196,11 @@ class Vault:
             except Exception:
                 # They go on waiting. Whoever writes to that column next is told.
                 pass
-        return Batch(self._native)
+        return Batch(self._shared)
 
     def in_batch(self) -> bool:
         """Whether what this thread and task write now belongs to a batch."""
-        return _mapped(self._native.in_batch)
+        return _mapped(lambda: self._shared.native.in_batch())
 
     # Writing later
 
@@ -218,7 +225,7 @@ class Vault:
         Where it refuses single tables only, the rows of the others are written, and the
         error names those that go on waiting.
         """
-        return _mapped(self._native.flush)
+        return _mapped(self._shared.native.flush)
 
     def close(self, discard: bool = False) -> None:
         """Write what waits and close all tables.
@@ -227,11 +234,9 @@ class Vault:
         for a drive that is gone.
         """
         with self._lock:
-            if self._closed:
+            if self.closed:
                 return
             tables = list(self._tables.values())
-        # What a fork has copied waits in the other process.
-        discard = discard or self._process != os.getpid()
         if not discard:
             self.flush()
         for table in tables:
@@ -240,9 +245,9 @@ class Vault:
             else:
                 table.close()
         with self._lock:
-            self._closed = True
+            self._shared.closed = True
             self._tables.clear()
-        self._native.close(discard)
+        self._shared.native.close(discard)
 
     def __enter__(self):
         return self
@@ -251,4 +256,4 @@ class Vault:
         self.close()
 
     def __repr__(self) -> str:
-        return f"Vault({self._path!r}, status={'closed' if self._closed else 'open'})"
+        return f"Vault({self._path!r}, status={'closed' if self.closed else 'open'})"

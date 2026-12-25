@@ -1,8 +1,7 @@
 //! From Python objects to stored bytes and back, for every table that keeps values.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use parking_lot::Mutex;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyMemoryView};
@@ -11,10 +10,15 @@ use super::autopacker::{AutoPacker, ValueKey};
 use super::compress::{compress, encoding_of, expand};
 use super::header::{EncodingType, Header, HEADER_SIZE};
 
-/// How one table encodes its values.
+/// Only bytes go in and come out.
+const NO_PACKER: u8 = 0;
+const WITHOUT_PICKLE: u8 = 1;
+const WITH_PICKLE: u8 = 2;
+
+/// How one table encodes its values. Without locks, which a forked child might find held.
 pub(crate) struct Values {
     headers: AtomicBool,
-    packer: Mutex<Option<AutoPacker>>,
+    packer: AtomicU8,
     compress: AtomicBool,
 }
 
@@ -23,22 +27,37 @@ impl Values {
     pub(crate) fn new(compress: bool) -> Self {
         Self {
             headers: AtomicBool::new(true),
-            packer: Mutex::new(Some(AutoPacker::new(true))),
+            packer: AtomicU8::new(WITH_PICKLE),
             compress: AtomicBool::new(compress),
         }
     }
 
     pub(crate) fn enable_auto_pack(&self, use_pickle: bool) {
-        *self.packer.lock() = Some(AutoPacker::new(use_pickle));
+        let packer = if use_pickle {
+            WITH_PICKLE
+        } else {
+            WITHOUT_PICKLE
+        };
+        self.packer.store(packer, Ordering::Relaxed);
         self.set_headers(true);
     }
 
     pub(crate) fn disable_auto_pack(&self) {
-        *self.packer.lock() = None;
+        self.packer.store(NO_PACKER, Ordering::Relaxed);
     }
 
     pub(crate) fn packer(&self) -> Option<AutoPacker> {
-        *self.packer.lock()
+        match self.packer.load(Ordering::Relaxed) {
+            NO_PACKER => None,
+            packer => Some(AutoPacker::new(packer == WITH_PICKLE)),
+        }
+    }
+
+    /// Encode as `other` does; whether values are compressed is up to the table.
+    pub(crate) fn take_over(&self, other: &Self) {
+        self.set_headers(other.has_headers());
+        self.packer
+            .store(other.packer.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     pub(crate) fn set_headers(&self, on: bool) {

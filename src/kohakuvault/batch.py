@@ -6,7 +6,7 @@ import sys
 import threading
 
 from . import errors as E
-from ._kvault import _after_fork, _before_fork, _tell_tasks_apart
+from ._kvault import _tell_tasks_apart
 
 _OWN_FILES = (os.path.dirname(os.path.abspath(__file__)) + os.sep, contextlib.__file__)
 
@@ -69,16 +69,16 @@ class Batch:
     It may be entered again, also inside itself: each block is a batch of its own.
     """
 
-    __slots__ = ("_native", "_open")
+    __slots__ = ("_handle", "_open")
 
-    def __init__(self, native):
-        self._native = native
+    def __init__(self, handle):
+        self._handle = handle
         # What each thread and task has open, the innermost last.
         self._open = {}
 
     def __enter__(self):
         try:
-            opened = self._native.batch(_who_am_i())
+            opened = self._handle.native.batch(_who_am_i())
         except Exception as ex:
             mapped = E.map_exception(ex)
             if mapped is ex:
@@ -110,9 +110,3 @@ class Batch:
 
 
 _tell_tasks_apart(_task_now)
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(
-        before=_before_fork,
-        after_in_parent=lambda: _after_fork(False),
-        after_in_child=lambda: _after_fork(True),
-    )

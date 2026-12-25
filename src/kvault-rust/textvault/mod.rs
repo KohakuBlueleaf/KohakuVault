@@ -107,6 +107,11 @@ impl _TextVault {
         self.inner.values.compresses()
     }
 
+    /// Encode values as `other` does
+    fn take_settings(&self, other: PyRef<'_, Self>) {
+        self.inner.values.take_over(&other.inner.values);
+    }
+
     /// Insert a document with text content and value
     ///
     /// Args:

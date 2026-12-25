@@ -13,6 +13,7 @@ from typing import Any, BinaryIO, Callable, Iterator, Optional, Union
 
 import kohakuvault.errors as E
 from kohakuvault._kvault import _KVault  # compiled PyO3 class
+from kohakuvault.forked import Handle, check_generation, generation, remember
 
 # Type aliases for better readability
 KeyType = Union[bytes, str]
@@ -204,7 +205,8 @@ class KVault(Mapping):
     page_size : int, default=32768
         SQLite page size in bytes (only effective on new databases).
     mmap_size : int, default=268_435_456 (256 MiB)
-        Memory-mapped I/O size.
+        Memory-mapped I/O size. 0 for a file on a drive that can go away: reading a
+        mapped page of it ends the process.
     cache_kb : int, default=100_000 (100 MB)
         Writer SQLite cache size in kilobytes.
     reader_cache_kb : int, default=8192
@@ -242,27 +244,22 @@ class KVault(Mapping):
         self._backoff = float(backoff_base)
         if self._retries < 1 or not math.isfinite(self._backoff) or self._backoff < 0:
             raise E.InvalidArgument("retries must be positive and backoff_base finite/nonnegative")
-        self._background_flush_error = None
-        self._closed = False
-        self._closing = False
-        self._lifecycle_lock = threading.Lock()
-        self._cache_lock_depth = 0
-        self._cache_lock_transition = False
-        self._cache_unlock_pending = False
         self._read_only = read_only
-        self._daemon_thread = None
-        self._daemon_stop = threading.Event()
+        self._start_anew()
 
         try:
             db_path = os.fspath(path)
         except Exception as ex:
             raise E.InvalidArgument(f"Invalid path: {path!r}") from ex
 
-        try:
-            self._inner = _KVault(
-                db_path,
+        chunk = self._chunk
+        shared = None if _vault is None else _vault._shared
+
+        def make(path):
+            return _KVault(
+                path,
                 table=table,
-                chunk_size=self._chunk,
+                chunk_size=chunk,
                 enable_wal=enable_wal,
                 page_size=page_size,
                 mmap_size=mmap_size,
@@ -271,18 +268,37 @@ class KVault(Mapping):
                 reader_cache_kb=reader_cache_kb,
                 reader_idle_limit=reader_idle_limit,
                 compress=compress,
-                vault=None if _vault is None else _vault._native,
+                vault=None if shared is None else shared.ready(),
             )
+
+        try:
+            self._handle = Handle(db_path, make)
         except Exception as ex:
             raise E.map_exception(ex)
 
         self._path = db_path
         if _vault is not None:
             self._read_only = _vault._read_only
+        remember(self)
+
+    def _start_anew(self) -> None:
+        """Forget the cache and its timer; they belong to one process."""
+        self._background_flush_error = None
+        self._closing = False
+        self._lifecycle_lock = threading.Lock()
+        self._cache_lock_depth = 0
+        self._cache_lock_transition = False
+        self._cache_unlock_pending = False
+        self._daemon_thread = None
+        self._daemon_stop = threading.Event()
+
+    @property
+    def _closed(self) -> bool:
+        return self._handle.closed
 
     @property
     def closed(self) -> bool:
-        return self._closed
+        return self._handle.closed
 
     @property
     def compress(self) -> bool:
@@ -313,7 +329,7 @@ class KVault(Mapping):
     def _native(self) -> _KVault:
         """Capture a live native reference without holding a lock during I/O."""
         # Capture ownership once; native admission rejects mutations after close.
-        inner = self._inner
+        inner = self._handle.native
         if inner is None:
             raise ValueError("Cannot operate on closed KVault")
         return inner
@@ -349,7 +365,7 @@ class KVault(Mapping):
             if self._closing:
                 raise RuntimeError("KVault close is already in progress")
             self._closing = True
-            inner = self._inner
+            inner = self._handle.native
             unlock_pending = self._cache_unlock_pending
 
         try:
@@ -363,8 +379,8 @@ class KVault(Mapping):
             except Exception as ex:
                 raise E.map_exception(ex) from ex
             with self._lifecycle_lock:
-                self._closed = True
-                self._inner = None
+                self._handle.closed = True
+                self._handle.native = None
             self._stop_daemon_thread()
         finally:
             with self._lifecycle_lock:
@@ -391,11 +407,7 @@ class KVault(Mapping):
 
     def __getitem__(self, key: KeyType) -> bytes:
         """Get value by key. Raises KeyError if not found."""
-        if self._closed:
-            raise ValueError("Cannot operate on closed KVault")
-
         k = _to_bytes_key(key)
-
         native = self._native()
         try:
             return native.get(k)
@@ -420,6 +432,7 @@ class KVault(Mapping):
         """Check if key exists."""
         if self._closed:
             return False
+        self._handle.ready()
         try:
             return self.exists(key)
         except Exception:
@@ -489,8 +502,11 @@ class KVault(Mapping):
         Pages use fresh snapshots and include this handle's buffered values.
         Concurrent changes are not a single, iterator-wide snapshot.
         """
+        begun = generation()
         for page in self._pages(prefix, limit, batch_size, items=False):
-            yield from page
+            for key in page:
+                yield key
+                check_generation(begun)
 
     def items(
         self,
@@ -510,8 +526,11 @@ class KVault(Mapping):
             pages = self._pages(prefix, limit, batch_size, items=True)
         else:
             pages = self._readable_pages(prefix, limit, batch_size, on_unreadable)
+        begun = generation()
         for page in pages:
-            yield from page
+            for item in page:
+                yield item
+                check_generation(begun)
 
     def _readable_pages(self, prefix, limit, batch_size, on_unreadable):
         """Pages of values that can be read, with the others told to `on_unreadable`."""
@@ -570,11 +589,7 @@ class KVault(Mapping):
         bytes | Any
             Value as bytes, or default if not found.
         """
-        if self._closed:
-            raise ValueError("Cannot operate on closed KVault")
-
         k = _to_bytes_key(key)
-
         native = self._native()
         try:
             return native.get(k)
@@ -602,11 +617,7 @@ class KVault(Mapping):
         value : Any (if auto-pack enabled) | bytes (if auto-pack disabled)
             Value to store.
         """
-        if self._closed:
-            raise ValueError("Cannot operate on closed KVault")
-
         k = _to_bytes_key(key)
-
         if isinstance(value, (bytearray, memoryview)):
             value = bytes(value)
         native = self._native()
@@ -1059,7 +1070,7 @@ class KVault(Mapping):
                 raise ValueError("Cannot lock cache on a closing or closed KVault")
             if self._cache_lock_transition:
                 raise RuntimeError("Cache lock transition is in progress")
-            inner = self._inner
+            inner = self._handle.native
             first = self._cache_lock_depth == 0
             if first:
                 self._cache_lock_transition = True
@@ -1079,27 +1090,33 @@ class KVault(Mapping):
                 self._cache_unlock_pending = False
                 self._cache_lock_transition = False
 
+        begun = generation()
         try:
             yield
         finally:
-            with self._lifecycle_lock:
-                last = self._cache_lock_depth == 1
-                if last:
-                    self._cache_lock_transition = True
-                else:
-                    self._cache_lock_depth -= 1
+            # A forked child has another cache, and that one is not locked.
+            if begun == generation():
+                self._unlock_cache(inner)
+
+    def _unlock_cache(self, inner) -> None:
+        with self._lifecycle_lock:
+            last = self._cache_lock_depth == 1
             if last:
-                unlocked = False
-                try:
-                    # Retain the captured native object throughout cleanup.
-                    inner.set_cache_locked(False)
-                    unlocked = True
-                finally:
-                    with self._lifecycle_lock:
-                        self._cache_lock_depth = 0
-                        # A later close or context can retry a failed native unlock.
-                        self._cache_unlock_pending = not unlocked
-                        self._cache_lock_transition = False
+                self._cache_lock_transition = True
+            else:
+                self._cache_lock_depth -= 1
+        if last:
+            unlocked = False
+            try:
+                # Retain the captured native object throughout cleanup.
+                inner.set_cache_locked(False)
+                unlocked = True
+            finally:
+                with self._lifecycle_lock:
+                    self._cache_lock_depth = 0
+                    # A later close or context can retry a failed native unlock.
+                    self._cache_unlock_pending = not unlocked
+                    self._cache_lock_transition = False
 
     @property
     def background_flush_error(self):

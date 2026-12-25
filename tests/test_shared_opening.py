@@ -197,12 +197,10 @@ def test_a_forked_child_opens_the_file_for_itself(tmp_path):
     a["waits"] = 1
 
     def work():
-        with pytest.raises(KohakuVaultError, match="open the file again"):
-            a["child"] = 1
-        a.close()
         with KVault(path, table="a") as own:
             own["child"] = 1
-            assert "waits" not in own
+            assert "waits" not in own and "waits" not in a
+            assert a["child"] == 1
 
     assert _forked(work)()
     assert a["child"] == 1
@@ -251,8 +249,9 @@ def test_a_child_may_not_open_a_file_that_was_in_use_at_the_fork(tmp_path):
     a = vault.kv("a")
 
     def work():
-        with pytest.raises(KohakuVaultError, match="spawn"):
-            Vault(path)
+        for use in (lambda: Vault(path), lambda: a["parent"], lambda: "parent" in a):
+            with pytest.raises(KohakuVaultError, match="spawn"):
+                use()
         with KVault(other) as own:
             own["child"] = 1
 

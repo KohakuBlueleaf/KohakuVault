@@ -32,22 +32,32 @@ with Vault("session.db") as vault:
 | One table is closed | Its waiting rows are written; the file stays open for the others. |
 | The file was replaced by another one | A new handle opens the new file. Handles of the old one stay with the old one. |
 | The file could not be read or written (I/O error) | No new handle joins that opening; the next one opens the file afresh. |
-| `os.fork()` | The child has to open the file again, see [Forked processes](#forked-processes). |
+| `os.fork()` | The child's objects open the file for themselves, see [Forked processes](#forked-processes). |
 
 Files are compared by identity, not by spelling. Move, replace or delete a file only while it is closed: Windows refuses it otherwise, and elsewhere the write-ahead log stays behind under the old name. On Unix, do not open a file with Python's own `sqlite3` module while a vault of the same process has it open: the two copies of SQLite undo each other's locks, which can damage the file. Use another process for that.
 
 ### Forked processes
 
-Handles that a process inherits by `os.fork()` (on Linux the default of `multiprocessing` before Python 3.14) raise an error, and closing them does nothing. The child opens the file again and has an opening of its own; rows that waited in the parent stay with the parent.
+Objects that a process inherits by `os.fork()` (on Linux the default of `multiprocessing` before Python 3.14, and so of PyTorch's `DataLoader`) begin anew in the child: each opens its file again at its first use, with the options it was made with, and is then as if it had just been made there. A dataset that is opened in the parent can be read by all its workers.
 
-A child that opens no vault does nothing with SQLite, so forking to start another program is always safe. The inherited connections stay open in it, a few file handles for each file, until it ends or opens the same file itself: SQLite would otherwise take the parent's locks for the child's own, and commits could be lost.
+Nothing comes along. Rows that wait, the cache, half-filled columns and their timers stay with the parent, which writes them once; the child sees what is committed and may read and write from there. A cache is off in the child until it is enabled there.
 
-A fork waits up to 50 milliseconds for reads and writes of other threads to end, and new ones wait until it is over. Two things cannot be waited for, and opening then raises an error that says so:
+Where beginning anew would mean something else, an error says what to do:
 
-- A batch is open on the file, or a value is being streamed into it. The child cannot open that file.
-- A single read or write takes longer than that. The child cannot open any vault.
+| Inherited | In the child |
+|---|---|
+| A batch that was open at the fork, or a value that was being streamed into the file | That file cannot be opened. |
+| An iterator that was begun before the fork | It ends with an error; begin a new one. |
+| A database in memory | It stays with the parent. |
+| A read or write of another thread that did not end within 50 milliseconds, for which the fork waits | No file can be opened. |
 
-Start such a process with `multiprocessing.get_context("spawn")`, or fork while no thread uses a vault.
+In the first and the last case start the process with `multiprocessing.get_context("spawn")`, or fork while no thread uses a vault.
+
+A child that opens nothing does nothing with SQLite, so forking to start another program is always safe. At the first opening of a file in the child the connections inherited for it are closed without touching the file. SQLite keeps one list for each process of the locks it holds, and the child has a copy of the parent's list but none of its locks; with the inherited connections in place it would take the parent's locks for its own, write without one, and lose commits.
+
+### Reading through mapped memory
+
+With `mmap_size` SQLite reads pages of the file through memory that maps it, which makes reading many small rows up to twice as fast. **If the drive goes away, reading a mapped page ends the process** (a bus error on Linux), where an ordinary read raises an error. Pass `mmap_size=0` for a file on a drive that can be unplugged or on a network share. `Vault` has it off; `KVault` and `VectorKVault` map up to 256 MiB of a file they open by path, and use what the vault has when they come from one.
 
 ## Batches
 

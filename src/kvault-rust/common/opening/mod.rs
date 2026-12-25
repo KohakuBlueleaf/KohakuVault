@@ -217,15 +217,12 @@ impl Opening {
         self.gate.has_batch() && !self.gate.in_batch()
     }
 
-    /// Whether this process opened the file, and not the one it was forked from.
-    pub(crate) fn is_ours(&self) -> bool {
-        cfg!(not(unix)) || std::process::id() == self.process
-    }
-
+    /// An error in a process that was forked from the one that opened the file.
     pub(crate) fn check_process(&self) -> Result<(), VaultError> {
-        if !self.is_ours() {
+        if cfg!(unix) && std::process::id() != self.process {
             return Err(VaultError::OtherProcess(format!(
-                "{} was opened by process {}. A process made by fork has to open the file again",
+                "a batch on {} was begun by process {} before this one was forked from it, and \
+                 ends there. Begin another one here",
                 self.path, self.process
             )));
         }

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 from ._kvault import _VectorKVault
+from .forked import Handle
 import kohakuvault.errors as E
 
 VectorInput = Union[np.ndarray, List[float], bytes]
@@ -75,16 +76,15 @@ class VectorKVault:
         compress: Optional[bool] = None,
         _vault=None,
     ):
-        self._native = _VectorKVault(
-            os.fspath(path),
-            table,
-            dimensions,
-            metric,
-            vector_type,
-            read_only,
-            compress,
-            None if _vault is None else _vault._native,
-        )
+        shared = None if _vault is None else _vault._shared
+
+        def make(path):
+            native = None if shared is None else shared.ready()
+            return _VectorKVault(
+                path, table, dimensions, metric, vector_type, read_only, compress, native
+            )
+
+        self._handle = Handle(os.fspath(path), make)
         self.path = path
         self.table = table
         self.dimensions = dimensions
@@ -93,13 +93,13 @@ class VectorKVault:
 
     @property
     def _vault(self):
-        if self._native is None:
+        if self._handle.closed:
             raise ValueError("VectorKVault is closed")
-        return self._native
+        return self._handle.native
 
     @property
     def closed(self) -> bool:
-        return self._native is None
+        return self._handle.closed
 
     @property
     def compress(self) -> bool:
@@ -108,9 +108,9 @@ class VectorKVault:
 
     def close(self) -> None:
         """Release native connections; vector writes commit before returning."""
-        native, self._native = self._native, None
-        if native is not None:
-            native.close()
+        if not self._handle.closed:
+            self._handle.closed = True
+            self._handle.native.close()
 
     def __enter__(self):
         self._vault
