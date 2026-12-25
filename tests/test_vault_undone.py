@@ -86,6 +86,31 @@ def test_rows_for_a_column_whose_deletion_is_taken_back_are_written(tmp_path):
         assert columns["s"].read() == [1, 2]
 
 
+@pytest.mark.parametrize("times", [1, 2])
+def test_rows_of_another_thread_for_a_column_whose_deletion_is_taken_back(tmp_path, times):
+    path = tmp_path / "elsewhere.db"
+    with Vault(path) as vault:
+        columns = vault.columns()
+        columns.enable_cache()
+        columns.create_column("s", "i64").append(1)
+        columns.flush_cache()
+
+        def add():
+            columns["s"].append(2)
+            return columns["s"]
+
+        with pytest.raises(_Back), vault.batch():
+            columns.delete_column("s")
+            for _ in range(times - 1):
+                columns.create_column("s", "f64")
+                columns.delete_column("s")
+            found = _on_another_thread(add)
+            raise _Back
+        assert columns["s"] is found and found.read() == [1, 2]
+    with ColumnVault(path) as columns:
+        assert columns["s"].read() == [1, 2]
+
+
 def test_a_table_that_cannot_be_made_again_at_once_is_made_later(tmp_path):
     path = tmp_path / "later.db"
     vault = Vault(path, busy_seconds=0.2)

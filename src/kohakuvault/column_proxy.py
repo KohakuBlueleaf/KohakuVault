@@ -523,6 +523,8 @@ class ColumnVault:
         self._block_bytes = block_bytes
         self._read_only = read_only
         self._columns = {}
+        # Deleted columns that somebody still has, or whose batch may be taken back.
+        self._deleted = weakref.WeakSet()
         self._deletions = 0
         self._start_anew()
         self._state = _ColumnState(self._path, make, read_only)
@@ -606,8 +608,12 @@ class ColumnVault:
             known = self._columns.get(name)
             if known is not None and known._col_id == col_id:
                 return known
-            column = self._columns[name] = self._column(name, col_id, codec, block_bytes)
-            if self._cache_config is not None:
+            # Other threads find a column until the batch that deletes it is committed.
+            column = next((one for one in self._deleted if one._col_id == col_id), None)
+            if column is None:
+                column = self._column(name, col_id, codec, block_bytes)
+            self._columns[name] = column
+            if self._cache_config is not None and not column._cache_enabled:
                 column.enable_cache(*self._cache_config)
             return column
 
@@ -635,6 +641,7 @@ class ColumnVault:
             self._columns.pop(name, None)
             self._deletions += 1
             if there:
+                self._deleted.add(column)
                 self._inner.when_undone(lambda: self._bring_back(column))
             return deleted
 
