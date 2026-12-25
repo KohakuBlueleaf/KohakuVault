@@ -47,6 +47,26 @@ def test_parts_of_a_sentence_are_found_and_it_comes_back_whole(tmp_path):
         assert one.search("合作")[0][2] == 2
 
 
+def test_breaks_that_a_text_has_of_its_own_stay(tmp_path):
+    own = [
+        "生\u200b態瓶",
+        "a\u200b瓶 b\u200bc",
+        "\u200b\u200b生\u200b\u200b態\u200b",
+        "\u200b" + "\u200b".join(SENTENCE) + "\u200b",
+    ]
+    with TextVault(str(tmp_path / "own.db")) as texts:
+        for number, text in enumerate(own, 1):
+            texts.insert(text, number)
+        assert [texts.get_by_id(number)[0] for number in (1, 2, 3, 4)] == own
+        # They count for nothing in a search, on either side of it.
+        for part in ("生態", "生\u200b態"):
+            assert sorted(value for _, _, value in texts.search(part)) == [1, 3, 4]
+        assert [value for _, _, value in texts.search("合作")] == [4]
+        assert texts.search_with_snippets("合作", snippet_tokens=30)[0][2].replace("**", "") in own
+        found = texts.search_with_snippets("b", highlight_start="<i>", highlight_end="</i>")
+        assert found[0][2] == "a\u200b瓶 <i>b</i>\u200bc"
+
+
 def test_a_table_keeps_its_way(tmp_path):
     path = str(tmp_path / "old.db")
     # What releases before 1.4 made.

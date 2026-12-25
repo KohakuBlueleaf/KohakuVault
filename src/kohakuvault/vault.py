@@ -2,7 +2,8 @@
 
 import os
 import threading
-from typing import Any, Callable, ContextManager, Dict, Iterable, List, Optional
+import weakref
+from typing import Any, Callable, Dict, List, Optional
 
 from . import errors as E
 from ._kvault import _Vault
@@ -73,6 +74,7 @@ class Vault:
         self._lock = threading.RLock()
         self._tables: Dict[tuple, Any] = {}
         self._cache = None
+        self._listeners: Dict[object, Callable] = {}
         self._closed = False
         self._process = os.getpid()
         self._native = _mapped(
@@ -182,7 +184,13 @@ class Vault:
         """
         columns = self._tables.get(("columns", ""))
         if columns is not None and not columns.closed and not self.in_batch():
-            columns.flush_cache()
+            try:
+                columns.flush_cache()
+            except E.DatabaseBusy:
+                raise
+            except Exception:
+                # They go on waiting. Whoever writes to that column next is told.
+                pass
         return Batch(self._native)
 
     def in_batch(self) -> bool:
@@ -205,27 +213,14 @@ class Vault:
             if not table.closed:
                 table._enable_shared_cache(cap_bytes, flush_threshold)
 
-    def flush(self, tables: Optional[Iterable[str]] = None) -> int:
+    def flush(self) -> int:
         """Write all that waits with one commit, and return how many entries that were.
 
-        When it fails everything goes on waiting, and may be flushed again. With
-        ``tables`` only what waits in these is written.
+        When the file refuses it everything goes on waiting, and may be flushed again.
+        Where it refuses single tables only, the rows of the others are written, and the
+        error names those that go on waiting.
         """
-        return _mapped(self._native.flush, None if tables is None else list(tables))
-
-    def together(self) -> ContextManager[None]:
-        """Have the rows that this thread lets wait inside written by one commit.
-
-        Until the block ends every flush leaves them out, also one of another thread,
-        whose own rows are written meanwhile. They are written by the first flush after
-        it, and also when the block raised: this is no batch, nothing is taken back.
-        A block inside another one belongs to it.
-        """
-        return _mapped(self._native.group, False)
-
-    def apart(self) -> ContextManager[None]:
-        """Inside ``together()``: have what is written here not wait for the rest."""
-        return _mapped(self._native.group, True)
+        return _mapped(self._native.flush)
 
     def waiting(self) -> Dict[str, List[bytes]]:
         """The keys whose rows or deletions wait, for each table that has any."""
@@ -234,11 +229,28 @@ class Vault:
     def on_commit(self, listener: Callable[[Dict[str, List[bytes]]], None]) -> Callable[[], None]:
         """Call ``listener({table: [keys]})`` after each commit to a key-value table.
 
-        It is called on the thread that wrote, once the rows are in the file. Keys that
-        ``clear()`` removed are not named. Returns a function that ends it.
+        It is called on the thread that wrote, once the rows are in the file; for rows
+        that were waiting when a batch began that is after the batch. Keys that
+        ``clear()`` removed are not named. Returns a function that ends it; it also ends
+        with this ``Vault``.
         """
-        number = _mapped(self._native.on_commit, listener)
-        return lambda: self._native.off_commit(number)
+        key = object()
+        self._listeners[key] = listener
+        vault = weakref.ref(self)
+
+        # The file is open as long as somebody uses it, so it must not refer to the vault.
+        def tell(rows):
+            listener = getattr(vault(), "_listeners", {}).get(key)
+            if listener is not None:
+                listener(rows)
+
+        number = _mapped(self._native.on_commit, tell)
+
+        def unsubscribe():
+            if self._listeners.pop(key, None) is not None:
+                self._native.off_commit(number)
+
+        return unsubscribe
 
     # Upkeep
 
@@ -277,6 +289,7 @@ class Vault:
         with self._lock:
             self._closed = True
             self._tables.clear()
+            self._listeners.clear()
         self._native.close(discard)
 
     def __enter__(self):

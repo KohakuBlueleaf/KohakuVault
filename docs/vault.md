@@ -32,9 +32,15 @@ with Vault("session.db") as vault:
 | One table is closed | Its waiting rows are written; the file stays open for the others. |
 | The file was replaced by another one | A new handle opens the new file. Handles of the old one stay with the old one. |
 | The file could not be read or written (I/O error) | No new handle joins that opening; the next one opens the file afresh. |
-| `os.fork()` | The child has to open the file again. Inherited handles raise an error that says so, and closing them does nothing. |
+| `os.fork()` | The child has to open the file again, see [Forked processes](#forked-processes). |
 
 Files are compared by identity, not by spelling. Move, replace or delete a file only while it is closed: Windows refuses it otherwise, and elsewhere the write-ahead log stays behind under the old name. On Unix, do not open a file with Python's own `sqlite3` module while a vault of the same process has it open: the two copies of SQLite undo each other's locks, which can damage the file. Use another process for that.
+
+### Forked processes
+
+Handles that a process inherits by `os.fork()` (on Linux the default of `multiprocessing` before Python 3.14) raise an error, and closing them does nothing. The child opens the file again and has an opening of its own; rows that waited in the parent stay with the parent.
+
+A file that was in use at the very moment of the fork cannot be opened in the child: a batch was open, or another thread was just reading, writing, opening or closing it. SQLite would then take the parent's locks for the child's own, and commits could be lost, so opening raises an error that says so. Other files are not affected. Start such a process with `multiprocessing.get_context("spawn")`, or fork while nobody uses the file.
 
 ## Batches
 
@@ -48,11 +54,12 @@ Everything written inside `with vault.batch():` is committed together at the end
 - **Nested batches.** An inner block that raises takes back its own writes only. If the exception is caught, the outer one goes on.
 - **A single refused write** that is caught leaves the rest of the batch valid.
 - **A full disk or a write error** ends the batch: every later write and the end of the block raise `BatchFailed`, also when the first error was caught.
-- **Rows that wait in a cache** are committed before the batch begins and are not taken back with it. Inside a batch nothing is buffered.
+- **Rows that wait in a cache** are committed before the batch begins and are not taken back with it; what the file refuses goes on waiting. Inside a batch nothing is buffered.
+- **Tables and columns made in a batch.** A table that was first opened in a batch exists also when the batch is taken back, empty. A column that was created in it does not: its `Column` raises `NotFound`.
 - **Without a write-ahead log** a reader can delay the commit; after `busy_seconds` it raises `DatabaseBusy` and the whole batch is taken back.
 - `optimize()` and `checkpoint()` cannot run inside a batch.
 
-`with vault.batch() as batch:` gives the batch itself; `batch.commit()` commits before the end of the block, and what follows in it is written by itself. Values that a `put_file()` streams in hold the writer as long as data comes; others wait for it and give up after 30 seconds without a chunk.
+`with vault.batch() as batch:` gives the batch itself; `batch.commit()` commits before the end of the block, and what follows in it is written by itself. A batch object can be entered again, each block being a batch of its own. Values that a `put_file()` streams in hold the writer as long as data comes; others wait for it and give up after 30 seconds without a chunk.
 
 ## Rows that wait
 
@@ -64,24 +71,9 @@ vault.waiting()        # {"events": [b"1", b"2"]}
 vault.flush()          # one commit for all key-value tables; returns the number of rows
 ```
 
-`Vault.enable_cache()` lets writes and deletions of all key-value tables wait together and commits them together. If that commit is refused everything goes on waiting and stays readable. A process that ends without `flush()` or `close()` loses what waits.
+`Vault.enable_cache()` lets writes and deletions of all key-value tables wait together and commits them together. If the file refuses that commit everything goes on waiting and stays readable. A process that ends without `flush()` or `close()` loses what waits.
 
-A flush takes the rows of all tables at one moment: a row that a thread wrote after another one is never in the file without it. `vault.flush(["events"])` writes only the named tables.
-
-```python
-with vault.together():
-    events["3"] = {"kind": "note"}
-    state["last"] = 3
-```
-
-No flush, also none of another thread, takes only a part of what is written in a `together()` block. Until the block ends every flush leaves these rows out and writes those of others; the first flush after it writes them with one commit. The block takes no lock, so nobody waits for it, and it takes nothing back: when it raises, what was written goes on waiting. Inside it `vault.apart()` lets single rows go ahead of the rest. A batch cannot begin inside it, `close()` writes the rows of an open block too, and a block with more than `cap_bytes` in one table raises.
-
-| | `batch()` | `together()` |
-|---|---|---|
-| Written | at the end of the block | by the next flush after the block |
-| Other threads that write | wait | go on |
-| An exception in the block | takes everything back | keeps what was written |
-| Tables | all kinds | key-value tables with a cache |
+A flush takes the rows of all tables at one moment: a row that a thread wrote after another one is never in the file without it. The exception is a table that cannot be written although the file can, because it is damaged or was removed. Its rows go on waiting and are named in the error of `flush()`; those of the other tables are written.
 
 `vault.close(discard=True)` gives up what waits and writes nothing more, for a drive that is gone.
 
@@ -91,7 +83,7 @@ No flush, also none of another thread, takes only a part of what is written in a
 unsubscribe = vault.on_commit(lambda rows: print(rows))   # {"events": [b"2"], "state": [b"x"]}
 ```
 
-The callback runs after each commit on the thread that made it, with the keys of each key-value table that were written or deleted. Rows of text, vector and column tables are not told. Commits of other processes, and `clear()`, are not told. An exception of the callback is reported through `sys.unraisablehook` and does not reach the writer. A callback that writes is told of its own write too.
+The callback runs after each commit on the thread that made it, with the keys of each key-value table that were written or deleted. Of rows that were waiting when a batch began it is told at the end of the batch. It is called as long as the `Vault` exists and is not closed. Rows of text, vector and column tables are not told. Commits of other processes, and `clear()`, are not told. An exception of the callback is reported through `sys.unraisablehook` and does not reach the writer. A callback that writes is told of its own write too.
 
 ## Compressed values
 

@@ -100,7 +100,10 @@ impl _KVault {
                 .map(|key| self.waiting_entry(&opening, key))
                 .collect();
             let known: Vec<bool> = waiting.iter().map(Option::is_some).collect();
-            let mut values: Vec<_> = waiting.into_iter().map(Option::flatten).collect();
+            let mut values: Vec<_> = waiting
+                .into_iter()
+                .map(|entry| entry.and_then(Entry::into_value))
+                .collect();
             if !known.iter().all(|known| *known) {
                 self.with_reader(|conn| {
                     // All committed lookups share one snapshot, not one

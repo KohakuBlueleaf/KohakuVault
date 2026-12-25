@@ -9,9 +9,9 @@
 
 mod batch;
 mod gate;
-mod groups;
 mod identity;
 mod registry;
+mod undone;
 
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
@@ -28,19 +28,20 @@ use rusqlite::Connection;
 pub(crate) use batch::OpenBatch;
 #[cfg(feature = "python")]
 pub(crate) use gate::tell_tasks_apart;
-#[cfg(feature = "python")]
-pub(crate) use groups::OpenGroup;
 pub(crate) use identity::{file_key, FileKey};
 #[cfg(feature = "python")]
 pub(crate) use registry::{hold_registry, release_registry};
+pub(crate) use undone::Gone;
 
-use self::batch::{Batch, Notes};
+use self::batch::Batch;
 use self::gate::{Entered, Gate};
-use self::groups::Groups;
 use self::registry::names_a_file;
+use self::undone::Notes;
+#[cfg(feature = "python")]
+use super::read_pool::close_untouched;
 use super::read_pool::{last_code, out_of_reach, NoReader, ReadPool};
 use super::{open_connection, open_readonly_connection, reader_pool, VaultError};
-use crate::kv::cache::{Entry, KvCache, Waiting};
+use crate::kv::cache::{Entry, FlushBatch, KvCache, Waiting};
 
 const STATEMENTS_KEPT: usize = 128;
 /// How long a table waits for somebody else unless it is told otherwise.
@@ -124,14 +125,16 @@ pub(crate) struct Opening {
     process: u32,
     mode: Mode,
     gate: Gate,
-    // Not dropped in a process that was forked from the one that opened the file.
+    // Not dropped in a forked process, where they were closed at the fork or never can be.
     writer: ManuallyDrop<Mutex<Writer>>,
     readers: ManuallyDrop<Option<ReadPool>>,
     wanted: Mutex<Sizes>,
     /// What the open batch did so far.
     notes: Mutex<Notes>,
+    /// Statements that make what open tables rest on and the file does not have.
+    owed: Mutex<Vec<String>>,
+    owing: AtomicBool,
     kvs: Mutex<Vec<Weak<Waiting>>>,
-    groups: Groups,
     listeners: Mutex<Vec<(u64, Listener)>>,
     listening: AtomicUsize,
     numbers: AtomicU64,
@@ -176,8 +179,9 @@ impl Opening {
             readers: ManuallyDrop::new(readers),
             wanted: Mutex::new(wish.sizes),
             notes: Mutex::new(Notes::default()),
+            owed: Mutex::new(Vec::new()),
+            owing: AtomicBool::new(false),
             kvs: Mutex::new(Vec::new()),
-            groups: Groups::default(),
             listeners: Mutex::new(Vec::new()),
             listening: AtomicUsize::new(0),
             numbers: AtomicU64::new(1),
@@ -234,6 +238,29 @@ impl Opening {
         Ok(())
     }
 
+    /// The file behind this opening, whatever its path looked like.
+    fn file(&self) -> Option<FileKey> {
+        let writer = self.writer.lock();
+        let path = writer.conn.path().filter(|path| !path.is_empty())?;
+        file_key(Path::new(path))
+    }
+
+    /// In a process that was forked: close the connections that came with it, if none was
+    /// in use at that moment. The file is not touched.
+    #[cfg(feature = "python")]
+    fn close_inherited(&self) -> bool {
+        if !self.gate.is_free() || !self.readers.as_ref().is_none_or(ReadPool::close_inherited) {
+            return false;
+        }
+        let Some(mut writer) = self.writer.try_lock() else {
+            return false;
+        };
+        let Ok(nothing) = Connection::open_in_memory() else {
+            return false;
+        };
+        close_untouched(std::mem::replace(&mut writer.conn, nothing))
+    }
+
     /// Wait for the writer connection.
     fn turn(&self, patience: Duration) -> Result<Turn<'_>, VaultError> {
         self.check_process()?;
@@ -273,6 +300,7 @@ impl Opening {
         E: From<VaultError> + From<rusqlite::Error>,
     {
         self.check_process()?;
+        self.make_owed_for_readers();
         if !self.in_batch() {
             if let Some(readers) = self.readers.as_ref() {
                 match readers.take() {
@@ -301,6 +329,18 @@ impl Opening {
             conn.execute_batch("ROLLBACK")?;
         }
         result
+    }
+
+    /// Make what is missing before somebody reads it, unless the file is in use.
+    fn make_owed_for_readers(&self) {
+        if !self.owes() || self.is_read_only() || self.gate.is_batch_thread() {
+            return;
+        }
+        if let Some(entered) = self.gate.try_enter() {
+            if let Ok(turn) = self.take_writer(entered, Duration::ZERO) {
+                self.try_make_owed(&turn.writer.conn);
+            }
+        }
     }
 
     /// Look something up on the writer connection if it is free, else on a reader.
@@ -346,11 +386,18 @@ impl Opening {
         E: From<VaultError>,
     {
         let conn = &turn.writer.conn;
-        let several = steps == Steps::Several;
+        let several = steps == Steps::Several || self.owes();
         if several {
             conn.execute_batch("BEGIN IMMEDIATE")
                 .map_err(VaultError::from)?;
         }
+        let made = match self.make_owed(conn) {
+            Ok(made) => made,
+            Err(error) => {
+                self.look_at_failure(conn);
+                return Err(error.into());
+            }
+        };
         let writing = Writing::new(self, conn);
         let mut result = operation(&writing);
         let notes = writing.notes.into_inner();
@@ -364,8 +411,10 @@ impl Opening {
             if !conn.is_autocommit() {
                 let _ = conn.execute_batch("ROLLBACK");
             }
+            self.owe(made);
+            let actions = notes.taken_back();
             drop(turn);
-            notes.undo();
+            actions.run();
             return result;
         }
         let written = notes.settle();
@@ -385,6 +434,9 @@ impl Opening {
     {
         turn.check_batch()?;
         let Writer { conn, batch, .. } = &mut *turn.writer;
+        if let Ok(made) = self.make_owed(conn) {
+            self.notes.lock().made.extend(made);
+        }
         let several = steps == Steps::Several;
         if several {
             conn.execute_batch("SAVEPOINT kv_step")
@@ -414,8 +466,9 @@ impl Opening {
                 batch.failed = Some(reason);
             }
         }
+        let actions = notes.taken_back();
         drop(turn);
-        notes.undo();
+        actions.run();
         result
     }
 
@@ -469,19 +522,19 @@ impl Opening {
         self.kvs.lock().iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// Write what waits in `kvs` with one commit, and tell how many entries that were.
+    /// Write what waits in `kvs` with one commit.
     ///
-    /// When it fails everything goes on waiting. A locked table is left out, or with
-    /// `required` an error. Rows of a group that has not ended are left out, but written
-    /// with `required`.
+    /// When the file refuses it everything goes on waiting. When it refuses the rows of
+    /// single tables, only these do. A locked table is left out, or with `required` an
+    /// error.
     pub(crate) fn flush(
         &self,
         patience: Duration,
         kvs: &[Arc<Waiting>],
         required: bool,
-    ) -> Result<usize, VaultError> {
+    ) -> Result<Flushed, VaultError> {
         if kvs.iter().all(|kv| kv.is_empty()) {
-            return Ok(0);
+            return Ok(Flushed::default());
         }
         let turn = self.turn(patience)?;
         if turn.entered == Some(Entered::InBatch) {
@@ -491,13 +544,13 @@ impl Opening {
                     "rows of other threads wait here; end the batch first".into(),
                 ));
             }
-            return Ok(0);
+            return Ok(Flushed::default());
         }
         let flushed = self.flush_in_turn(&turn, kvs, required);
         drop(turn);
-        let (count, written) = flushed?;
-        self.tell(written);
-        Ok(count)
+        let mut flushed = flushed?;
+        self.tell(std::mem::take(&mut flushed.written));
+        Ok(flushed)
     }
 
     fn flush_in_turn(
@@ -505,8 +558,8 @@ impl Opening {
         turn: &Turn<'_>,
         kvs: &[Arc<Waiting>],
         required: bool,
-    ) -> Result<(usize, Written), VaultError> {
-        let mut batches = Vec::new();
+    ) -> Result<Flushed, VaultError> {
+        let mut batches: Batches<'_> = Vec::new();
         {
             // All at once: what a thread put into one table and then into another is
             // never written without the first.
@@ -522,55 +575,75 @@ impl Opening {
             {
                 return Err(VaultError::Cache("cannot flush a locked nonempty cache".into()));
             }
-            let open = if required {
-                Default::default()
-            } else {
-                self.groups.open()
-            };
             for (kv, cache) in &mut caches {
                 if kv.is_locked() {
                     continue;
                 }
-                if let Some(batch) = cache.as_mut().and_then(|cache| cache.begin_flush(&open)) {
+                if let Some(batch) = cache.as_mut().and_then(KvCache::begin_flush) {
                     batches.push((*kv, batch));
                 }
             }
         }
-        if batches.is_empty() {
-            return Ok((0, Written::new()));
-        }
 
         let conn = &turn.writer.conn;
-        let result = (|| -> rusqlite::Result<()> {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            for (kv, batch) in &batches {
-                batch.write(conn, &kv.table)?;
-            }
-            conn.execute_batch("COMMIT")
-        })();
-        if result.is_err() {
+        let mut flushed = Flushed { tables: batches.len(), ..Default::default() };
+        while !batches.is_empty() {
+            let Err((place, error)) = self.commit_waiting(conn, &batches) else {
+                break;
+            };
+            let alone = place.filter(|_| !conn.is_autocommit() && is_of_one_table(&error));
             self.look_at_failure(conn);
             if !conn.is_autocommit() {
                 let _ = conn.execute_batch("ROLLBACK");
             }
+            let Some(place) = alone else {
+                finish_flushes(batches, false);
+                return Err(error);
+            };
+            let refused = batches.remove(place);
+            flushed.refused.push((Arc::clone(&refused.0.table), error));
+            finish_flushes(vec![refused], false);
         }
 
-        let count = batches.iter().map(|(_, batch)| batch.map.len()).sum();
-        let mut written = Written::new();
-        if result.is_ok() && self.is_listened_to() {
+        flushed.count = batches.iter().map(|(_, batch)| batch.map.len()).sum();
+        if self.is_listened_to() {
             for (kv, batch) in &batches {
-                written.extend(
-                    batch
-                        .map
-                        .keys()
-                        .map(|key| (Arc::clone(&kv.table), key.clone())),
-                );
+                let keys = batch.map.keys();
+                flushed
+                    .written
+                    .extend(keys.map(|key| (Arc::clone(&kv.table), key.clone())));
             }
         }
-        // SQL has committed or rolled back before readers stop seeing the rows.
-        finish_flushes(batches, result.is_ok());
-        result?;
-        Ok((count, written))
+        // SQL has committed before readers stop seeing the rows.
+        finish_flushes(batches, true);
+        Ok(flushed)
+    }
+
+    /// One transaction for all of `batches`. A failure says in which of them it was, if in
+    /// one.
+    fn commit_waiting(
+        &self,
+        conn: &Connection,
+        batches: &Batches<'_>,
+    ) -> Result<(), (Option<usize>, VaultError)> {
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| (None, error.into()))?;
+        let made = self.make_owed(conn).map_err(|error| (None, error))?;
+        let written = batches
+            .iter()
+            .enumerate()
+            .try_for_each(|(place, (kv, batch))| {
+                let written = batch.write(conn, &kv.table);
+                written.map_err(|error| (Some(place), error.into()))
+            });
+        let committed = written.and_then(|()| {
+            conn.execute_batch("COMMIT")
+                .map_err(|error| (None, error.into()))
+        });
+        if committed.is_err() {
+            self.owe(made);
+        }
+        committed
     }
 
     /// Whether `entry` waits for `key` although the open batch has written that key since.
@@ -617,10 +690,64 @@ impl Opening {
     }
 }
 
-fn finish_flushes(
-    batches: Vec<(&Arc<Waiting>, Arc<crate::kv::cache::FlushBatch>)>,
-    committed: bool,
-) {
+type Batches<'a> = Vec<(&'a Arc<Waiting>, Arc<FlushBatch>)>;
+
+/// What a flush wrote.
+#[derive(Default)]
+pub(crate) struct Flushed {
+    count: usize,
+    /// How many tables had rows waiting.
+    tables: usize,
+    written: Written,
+    /// Tables whose rows go on waiting, and why.
+    refused: Vec<(Arc<str>, VaultError)>,
+}
+
+impl Flushed {
+    /// How many entries were written; an error when any table was refused.
+    pub(crate) fn all(self) -> Result<usize, VaultError> {
+        let names: Vec<_> = self.refused.iter().map(|(table, _)| &**table).collect();
+        let names = names.join(", ");
+        match self.refused.into_iter().next() {
+            Some((_, error)) if self.tables == 1 => Err(error),
+            Some((_, error)) => Err(error.about(&format!(
+                "what waits for {names} could not be written and goes on waiting, all other \
+                 rows are written"
+            ))),
+            None => Ok(self.count),
+        }
+    }
+
+    /// An error when `table` was refused.
+    pub(crate) fn of(self, table: &str) -> Result<usize, VaultError> {
+        match self.refused.iter().any(|(other, _)| **other == *table) {
+            true => self.all(),
+            false => Ok(self.count),
+        }
+    }
+}
+
+/// Whether `error` says something about the table that was written, and nothing about the
+/// file.
+fn is_of_one_table(error: &VaultError) -> bool {
+    use rusqlite::ffi;
+    let VaultError::Sqlite(error) = error else {
+        return false;
+    };
+    let code = error.sqlite_error().map(|error| error.extended_code & 0xff);
+    matches!(
+        code,
+        Some(
+            ffi::SQLITE_ERROR
+                | ffi::SQLITE_CONSTRAINT
+                | ffi::SQLITE_CORRUPT
+                | ffi::SQLITE_MISMATCH
+                | ffi::SQLITE_TOOBIG
+        )
+    )
+}
+
+fn finish_flushes(batches: Batches<'_>, committed: bool) {
     for (kv, batch) in batches {
         let retired = kv
             .cache
@@ -648,12 +775,10 @@ fn last_reason(conn: &Connection) -> String {
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        // What a fork has copied belongs to the parent: closing it here could end the
-        // write-ahead log under the parent.
+        // What a fork has copied belongs to the parent.
         if self.check_process().is_err() {
             return;
         }
-        registry::forget(self);
         // Taken exactly once, here.
         let (readers, writer) = unsafe {
             (ManuallyDrop::take(&mut self.readers), ManuallyDrop::take(&mut self.writer))
@@ -663,6 +788,8 @@ impl Drop for Opening {
         if !self.is_read_only() && !self.no_checkpoint.load(Ordering::Relaxed) {
             let _ = writer.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
         }
+        drop(writer);
+        registry::forget(self);
     }
 }
 
@@ -754,6 +881,11 @@ impl<'a> Writing<'a> {
         self.conn.execute_batch(&sql)?;
         self.notes.borrow_mut().made.push(sql);
         Ok(())
+    }
+
+    /// The column `id` was made here.
+    pub(crate) fn made_column(&self, id: i64) {
+        self.notes.borrow_mut().columns.push((id, Gone::default()));
     }
 
     /// Run `action` if what is written here is taken back.

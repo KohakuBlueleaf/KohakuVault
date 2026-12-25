@@ -23,7 +23,7 @@ mod vector_utils;
 #[cfg(feature = "python")]
 mod vkvault;
 
-pub use col::{ColError, ColResult, ColumnInfo, ColumnVault};
+pub use col::{ColError, ColResult, ColumnId, ColumnInfo, ColumnVault};
 pub use common::VaultError;
 pub use kv::{EncodingType, Header, HeaderFlags, KVault, KVaultOptions, HEADER_SIZE};
 pub use textvault::{escape_fts5_query, TextRecord, TextSearchHit, TextVault, Words};
@@ -104,6 +104,7 @@ mod py {
         vault::register_vault_types(m)?;
         m.add_class::<kv::_KVault>()?;
         m.add_class::<col::_ColumnVault>()?;
+        m.add_class::<col::_ColumnId>()?;
         m.add_class::<packer::DataPacker>()?;
 
         // Register CSB+Tree (Python object keys & values)

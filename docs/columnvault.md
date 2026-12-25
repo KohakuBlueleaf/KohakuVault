@@ -97,7 +97,7 @@ Fixed-width caches use one byte buffer. Variable caches add an offsets buffer; e
 
 `with vault.cache(...)` covers existing and newly created columns. Nested cache contexts restore prior settings. Context exit flushes even when the body raises; it is not a rollback transaction.
 
-`enable_cache(flush_interval=...)` optionally starts a timer thread inside the application. No external daemon/service is required. Timer errors surface on a subsequent operation. `lock_cache()` pauses timer flushes only, not threshold flushes, and does not make multiple columns atomic.
+`enable_cache(flush_interval=...)` optionally starts a timer thread inside the application. No external daemon/service is required. Timer errors surface on a subsequent operation. An error of `append()` or `extend()` means that the rows were not taken; a flush that fails after they were is told to whoever appends next. `lock_cache()` pauses timer flushes only, not threshold flushes, and does not make multiple columns atomic.
 
 Use `close()` or a context manager to flush and release handles, especially on Windows. Closing invalidates column handles. A failed flush/close remains retryable. `checkpoint()` flushes caches and returns SQLite's `(busy, log_frames, checkpointed_frames)` result; checkpointing and committing are separate operations.
 

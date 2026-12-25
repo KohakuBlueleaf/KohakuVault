@@ -54,7 +54,7 @@ use self::values::Values;
 #[cfg(feature = "python")]
 use crate::common::meta::{self, MetaTable};
 #[cfg(feature = "python")]
-use crate::common::opening::{Mode, Opening, Sizes, Steps, Wish};
+use crate::common::opening::{Flushed, Mode, Opening, Sizes, Steps, Wish};
 #[cfg(feature = "python")]
 use crate::common::{checkpoint_wal, CacheError, VaultError};
 #[cfg(feature = "python")]
@@ -305,8 +305,7 @@ impl _KVault {
     /// # Returns
     /// Number of entries flushed
     fn flush_cache(&self, _py: Python<'_>) -> PyResult<usize> {
-        _py.allow_threads(|| self.flush_cache_native())
-            .map_err(Into::into)
+        Ok(_py.allow_threads(|| self.flush_waiting()?.all())?)
     }
 
     /// Keys whose row or deletion waits for its commit.
@@ -343,7 +342,7 @@ impl _KVault {
                 let mut statement = conn.prepare_cached(&sql)?;
                 for (key, entry) in waiting {
                     let exists: bool = statement.query_row([key], |row| row.get(0))?;
-                    count += i64::from(entry.is_some()) - i64::from(exists);
+                    count += i64::from(entry.value().is_some()) - i64::from(exists);
                 }
                 Ok(count)
             })
@@ -558,8 +557,8 @@ impl _KVault {
         if known {
             return Ok(());
         }
-        opening.write(self.patience, Steps::Several, |conn| {
-            Ok(MetaTable::register_feature(conn, meta::KV_FEATURES_KEY, feature)?)
+        opening.write(self.patience, Steps::One, |writing| {
+            Ok(writing.make(MetaTable::feature_sql(meta::KV_FEATURES_KEY, feature))?)
         })
     }
 
@@ -648,8 +647,6 @@ impl _KVault {
         if opening.in_batch() {
             return Ok(false);
         }
-        // Asked before any lock is taken, because it can run Python.
-        let group = opening.group_now();
         // Retry cache admission if another writer fills it during a flush.
         loop {
             let mutation = self.mutation_gate.read().unwrap();
@@ -658,10 +655,10 @@ impl _KVault {
             let Some(cache) = guard.as_mut() else {
                 return Ok(false);
             };
-            if entry.is_none() && !cache.deletions {
+            if entry.value().is_none() && !cache.deletions {
                 return Ok(false);
             }
-            let admitted = cache.admit(key, entry.clone(), group);
+            let admitted = cache.admit(key, entry.clone());
             let flush = cache.should_flush();
             drop(guard);
             drop(mutation);
@@ -678,16 +675,7 @@ impl _KVault {
                             "cache is full while flushing is locked".into(),
                         ));
                     }
-                    let written = self.flush_cache_native()?;
-                    let grouped = || {
-                        let cache = self.waiting.cache.lock().unwrap();
-                        cache.as_ref().is_some_and(KvCache::has_grouped)
-                    };
-                    if written == 0 && grouped() {
-                        return Err(VaultError::Cache(
-                            "cache is full of rows that are being put together".into(),
-                        ));
-                    }
+                    self.flush_waiting()?.of(&self.table)?;
                 }
             }
         }
@@ -696,7 +684,7 @@ impl _KVault {
     /// Flush because enough waits. During a batch of somebody else there is still room.
     pub(crate) fn flush_at_threshold(&self, opening: &Opening) -> Result<(), VaultError> {
         if !opening.has_batch_elsewhere() {
-            self.flush_cache_native()?;
+            self.flush_waiting()?.of(&self.table)?;
         }
         Ok(())
     }
@@ -720,10 +708,11 @@ impl _KVault {
         Ok(())
     }
 
-    pub(crate) fn flush_cache_native(&self) -> Result<usize, VaultError> {
+    /// Flush this table, and with it all that are flushed together.
+    fn flush_waiting(&self) -> Result<Flushed, VaultError> {
         self.ensure_open()?;
         if self.waiting.is_locked() {
-            return Ok(0);
+            return Ok(Flushed::default());
         }
         let opening = self.opening()?;
         if !self.waiting.together.load(Ordering::Relaxed) {
@@ -756,7 +745,8 @@ impl _KVault {
             }
             // Not under the gate: a batch that has the connection may have to pass it.
             self.opening()?
-                .flush(self.patience, std::slice::from_ref(&self.waiting), true)?;
+                .flush(self.patience, std::slice::from_ref(&self.waiting), true)?
+                .all()?;
         }
     }
 }

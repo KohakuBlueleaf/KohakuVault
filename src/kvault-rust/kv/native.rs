@@ -227,9 +227,7 @@ impl KVault {
         let conn = conn_guard.as_mut().ok_or(VaultError::Closed)?;
         let batch = {
             let mut cache_guard = self.cache.lock().unwrap();
-            cache_guard
-                .as_mut()
-                .and_then(|cache| cache.begin_flush(&Default::default()))
+            cache_guard.as_mut().and_then(KvCache::begin_flush)
         };
         let Some(batch) = batch else {
             return Ok(0);
@@ -339,7 +337,7 @@ impl KVault {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, VaultError> {
         self.ensure_open()?;
         if let Some(entry) = self.waiting(key) {
-            return Ok(entry.map(|value| (*value).clone()));
+            return Ok(entry.value().map(|value| value.to_vec()));
         }
         let stored: Option<Vec<u8>> = self.with_point_reader(|conn| {
             let sql = format!("SELECT value FROM {} WHERE key = ?1", self.table);
@@ -361,7 +359,7 @@ impl KVault {
         let mut misses: Vec<(usize, &[u8])> = Vec::new();
         for (idx, key) in keys.iter().enumerate() {
             match self.waiting(key) {
-                Some(entry) => results.push(entry.map(|value| (*value).clone())),
+                Some(entry) => results.push(entry.value().map(|value| value.to_vec())),
                 None => {
                     results.push(None);
                     misses.push((idx, *key));
@@ -423,7 +421,7 @@ impl KVault {
     pub fn exists(&self, key: &[u8]) -> Result<bool, VaultError> {
         self.ensure_open()?;
         if let Some(entry) = self.waiting(key) {
-            return Ok(entry.is_some());
+            return Ok(entry.value().is_some());
         }
         self.with_point_reader(|conn| {
             let sql = format!("SELECT 1 FROM {} WHERE key = ?1", self.table);

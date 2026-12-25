@@ -6,6 +6,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rusqlite::{params, OptionalExtension, Row};
 
+use super::words::MARKS;
 use crate::common::VaultError;
 use crate::kv::autopacker::ValueKey;
 use crate::textvault::core::TextVault;
@@ -211,21 +212,24 @@ impl TextVault {
             return Ok(Vec::new());
         }
         let column = snippet_column.map_or(Ok(0), |column| self.column_index(column))?;
-        let quoted = |text: Option<&str>| text.unwrap_or("**").replace('\'', "''");
         let field = format!(
             "snippet({}, {column}, '{}', '{}', '...', {}), ",
             self.table,
-            quoted(highlight_start),
-            quoted(highlight_end),
+            MARKS[0],
+            MARKS[1],
             snippet_tokens.unwrap_or(10)
         );
         let hits = py.allow_threads(|| {
             self.ranked(expression, k, &field, 1, |row| row.get::<_, String>(2))
         })?;
+        let marks = [
+            highlight_start.unwrap_or("**"),
+            highlight_end.unwrap_or("**"),
+        ];
         hits.into_iter()
             .map(|(id, score, snippet, value)| {
                 let value = self.values.unpack(py, ValueKey::Id(id), &value)?;
-                Ok((id, score, self.words.join_snippet(snippet), value))
+                Ok((id, score, self.words.join_snippet(snippet, marks), value))
             })
             .collect()
     }

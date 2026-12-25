@@ -1,5 +1,6 @@
 //! Column catalog, connection ownership, and transactional publication.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{ColError, ColResult};
 use crate::common::meta::MetaTable;
-use crate::common::opening::{Opening, Steps, Wish, Writing, PATIENCE};
+use crate::common::opening::{Gone, Opening, Steps, Wish, Writing, PATIENCE};
 
 pub(crate) const FORMAT_VERSION: i64 = 1;
 pub(crate) const MAX_BLOCK_BYTES: usize = 512 << 20;
@@ -22,7 +23,33 @@ pub(crate) struct Meta {
     pub block_bytes: usize,
 }
 
-pub(crate) fn meta(conn: &Connection, id: i64) -> ColResult<Meta> {
+/// Which column is meant. One that was made in a batch and taken back with it is never
+/// mistaken for a later one that got its number.
+#[derive(Clone)]
+pub struct ColumnId {
+    pub(crate) number: i64,
+    pub(crate) gone: Option<Gone>,
+}
+
+impl From<i64> for ColumnId {
+    fn from(number: i64) -> Self {
+        Self { number, gone: None }
+    }
+}
+
+impl ColumnId {
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone
+            .as_ref()
+            .is_some_and(|gone| gone.load(Ordering::Acquire))
+    }
+}
+
+pub(crate) fn meta(conn: &Connection, column: &ColumnId) -> ColResult<Meta> {
+    if column.is_gone() {
+        return Err(ColError::NotFound);
+    }
+    let id = column.number;
     let found = conn
         .query_row(
             "SELECT elem_size, length, block_bytes FROM kvault_col_columns WHERE col_id = ?1",
@@ -189,7 +216,9 @@ impl Core {
                 "INSERT INTO kvault_col_columns(name, dtype, elem_size, block_bytes) VALUES (?1, ?2, ?3, ?4)",
                 params![name, dtype, elem_size as i64, block_bytes as i64],
             )?;
-            Ok(tx.last_insert_rowid())
+            let id = tx.last_insert_rowid();
+            tx.made_column(id);
+            Ok(id)
         })
     }
 
@@ -203,14 +232,20 @@ impl Core {
                 )
                 .optional()?;
             let (id, dtype) = row.ok_or(ColError::NotFound)?;
-            let meta = meta(conn, id)?;
+            let meta = meta(conn, &id.into())?;
             Ok((id, dtype, meta.elem_size, meta.length, meta.block_bytes))
         })
     }
 
-    pub(crate) fn clear(&self, id: i64) -> ColResult<()> {
+    /// The column `number`, as it is seen now.
+    #[cfg(feature = "python")]
+    pub(crate) fn column(&self, number: i64) -> ColResult<ColumnId> {
+        Ok(ColumnId { number, gone: self.opening()?.column_of_batch(number) })
+    }
+
+    pub(crate) fn clear(&self, column: &ColumnId) -> ColResult<()> {
         self.write(|tx| {
-            meta(tx, id)?;
+            let id = meta(tx, column)?.id;
             tx.execute("DELETE FROM kvault_col_blocks WHERE col_id = ?1", [id])?;
             tx.execute("UPDATE kvault_col_columns SET length = 0 WHERE col_id = ?1", [id])?;
             Ok(())

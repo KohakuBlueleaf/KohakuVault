@@ -1,6 +1,7 @@
 """The tables of one file that a process has open share one opening of it."""
 
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -159,7 +160,23 @@ def test_a_damaged_value_does_not_end_the_reading_of_the_others(tmp_path):
     vault.close()
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+_forks = pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+
+
+def _forked(work):
+    """Run ``work`` in a forked child; gives a function that waits for it to succeed."""
+    child = os.fork()
+    if child == 0:
+        code = 1
+        try:
+            work()
+            code = 0
+        finally:
+            os._exit(code)
+    return lambda: os.waitpid(child, 0)[1] == 0
+
+
+@_forks
 def test_a_forked_child_opens_the_file_for_itself(tmp_path):
     path = tmp_path / "fork.db"
     vault = Vault(path)
@@ -167,24 +184,86 @@ def test_a_forked_child_opens_the_file_for_itself(tmp_path):
     a["parent"] = 1
     vault.enable_cache()
     a["waits"] = 1
-    child = os.fork()
-    if child == 0:
-        code = 1
-        try:
-            try:
-                a["child"] = 1
-            except KohakuVaultError as error:
-                assert "open the file again" in str(error)
-                a.close()
-                with KVault(path, table="a") as own:
-                    own["child"] = 1
-                    assert "waits" not in own
-                del vault, a
-                code = 0
-        finally:
-            os._exit(code)
-    assert os.waitpid(child, 0)[1] == 0
+
+    def work():
+        with pytest.raises(KohakuVaultError, match="open the file again"):
+            a["child"] = 1
+        a.close()
+        with KVault(path, table="a") as own:
+            own["child"] = 1
+            assert "waits" not in own
+
+    assert _forked(work)()
     assert a["child"] == 1
     vault.close()
     with KVault(path, table="a") as own:
         assert sorted(own.keys()) == [b"child", b"parent", b"waits"]
+
+
+@_forks
+@pytest.mark.parametrize("wal", [True, False])
+def test_a_child_loses_nothing_when_the_parent_closes_first(tmp_path, wal):
+    path = tmp_path / "first.db"
+    vault = Vault(path, enable_wal=wal)
+    vault.kv("a")["parent"] = 1
+    assert dict(vault.kv("a").items()) == {b"parent": 1}
+    (heard, tell), (hears, told) = os.pipe(), os.pipe()
+
+    def work():
+        own = Vault(path, enable_wal=wal)
+        own.kv("a")["before"] = 1
+        os.write(told, b"1")
+        os.read(heard, 1)
+        own.kv("a")["after"] = 1
+        os.write(told, b"1")
+        os.read(heard, 1)
+
+    ended = _forked(work)
+    os.read(hears, 1)
+    vault.close()
+    os.write(tell, b"1")
+    os.read(hears, 1)
+    # Asked while the child still has the file open, by a program that knows of nothing.
+    script = "import sys, kohakuvault as k; print(sorted(k.KVault(sys.argv[1], table='a')))"
+    seen = subprocess.run(
+        [sys.executable, "-c", script, str(path)], capture_output=True, text=True, timeout=60
+    )
+    os.write(tell, b"1")
+    assert ended()
+    assert seen.stdout.strip() == "[b'after', b'before', b'parent']", seen.stderr
+
+
+@_forks
+def test_a_child_may_not_open_a_file_that_was_in_use_at_the_fork(tmp_path):
+    path, other = tmp_path / "used.db", tmp_path / "other.db"
+    vault = Vault(path)
+    a = vault.kv("a")
+
+    def work():
+        with pytest.raises(KohakuVaultError, match="spawn"):
+            Vault(path)
+        with KVault(other) as own:
+            own["child"] = 1
+
+    with vault.batch():
+        a["parent"] = 1
+        ended = _forked(work)
+        assert ended()
+    begun, end = threading.Event(), threading.Event()
+
+    def hold():
+        with vault.batch():
+            a["thread"] = 1
+            begun.set()
+            end.wait(20)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert begun.wait(10)
+    ended = _forked(work)
+    assert ended()
+    end.set()
+    holder.join(20)
+    vault.close()
+    with KVault(path, table="a") as own:
+        assert sorted(own.keys()) == [b"parent", b"thread"]

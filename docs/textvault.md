@@ -130,7 +130,7 @@ tv.search("合作")        # finds it
 tv.search("作合")        # does not: the order counts
 ```
 
-To do so the table holds a zero-width space (U+200B) beside each such character. It is taken out of every text and snippet that is returned; only a program that reads the table with SQL sees it.
+To do so the table holds a zero-width space (U+200B) beside each such character. It is taken out of every text and snippet that is returned; only a program that reads the table with SQL sees it. Zero-width spaces that a text has of its own come back as they were.
 
 This is a property of the table, given when it is made:
 
@@ -139,7 +139,7 @@ TextVault("a.db").words                      # "cjk" for a new table
 TextVault("b.db", words="plain")             # as FTS5 breaks it: a run of characters is one word
 ```
 
-A table made before 1.4.0 stays `"plain"` and its results do not change. To search it by parts, insert its texts into a new table. If the program itself had put U+200B between the characters, open the existing table with `words="cjk"`: nothing is broken up twice, and nothing has to be built again.
+A table made before 1.4.0 stays `"plain"` and its results do not change. To search it by parts, insert its texts into a new table. If the program itself had put U+200B between the characters, open the existing table with `words="cjk"` and hand over texts and queries without them from then on: they are taken for the table's own, and nothing has to be built again.
 
 ## CRUD Operations
 

@@ -137,6 +137,16 @@ impl MetaTable {
         Self::set(conn, feature_key, &features_str)
     }
 
+    /// The statement that registers a feature, and does nothing where it is registered.
+    #[cfg(feature = "python")]
+    pub(crate) fn feature_sql(feature_key: &str, feature: &str) -> String {
+        format!(
+            "INSERT INTO kohakuvault_meta (key, value) VALUES ('{feature_key}', '{feature}') \
+             ON CONFLICT(key) DO UPDATE SET value = value || ',{feature}' \
+             WHERE instr(',' || value || ',', ',{feature},') = 0;"
+        )
+    }
+
     /// Get schema version (returns "0" if not set)
     #[allow(dead_code)] // Used by ColumnVault
     pub fn get_schema_version(conn: &Connection) -> rusqlite::Result<String> {

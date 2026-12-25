@@ -14,8 +14,8 @@ use pyo3::types::PyBytes;
 use rusqlite::params;
 use thiserror::Error;
 
-pub use core::ColumnInfo;
 use core::{meta, Core};
+pub use core::{ColumnId, ColumnInfo};
 
 use crate::common::VaultError;
 #[cfg(feature = "python")]
@@ -121,8 +121,9 @@ impl ColumnVault {
     }
 
     /// Return the committed row count of column `id`.
-    pub fn length(&self, id: i64) -> ColResult<usize> {
-        self.core.read(|conn| Ok(meta(conn, id)?.length))
+    pub fn length(&self, id: impl Into<ColumnId>) -> ColResult<usize> {
+        let id = id.into();
+        self.core.read(|conn| Ok(meta(conn, &id)?.length))
     }
 
     /// List all columns as `(name, dtype, length)` ordered by `col_id`.
@@ -145,8 +146,8 @@ impl ColumnVault {
     }
 
     /// Clear all rows from column `id`.
-    pub fn clear(&self, id: i64) -> ColResult<()> {
-        self.core.clear(id)
+    pub fn clear(&self, id: impl Into<ColumnId>) -> ColResult<()> {
+        self.core.clear(&id.into())
     }
 
     /// Close primary and pooled connections.
@@ -160,48 +161,74 @@ impl ColumnVault {
     }
 
     /// Append raw little-endian fixed-width rows to column `id`.
-    pub fn append_fixed(&self, id: i64, data: &[u8]) -> ColResult<()> {
+    pub fn append_fixed(&self, id: impl Into<ColumnId>, data: &[u8]) -> ColResult<()> {
+        let id = id.into();
         self.core
-            .write(|tx| fixed::append(tx, &meta(tx, id)?, data))
+            .write(|tx| fixed::append(tx, &meta(tx, &id)?, data))
     }
 
     /// Read a contiguous slice `[start .. start + count)` of fixed-width rows.
-    pub fn read_fixed(&self, id: i64, start: usize, count: Option<usize>) -> ColResult<Vec<u8>> {
+    pub fn read_fixed(
+        &self,
+        id: impl Into<ColumnId>,
+        start: usize,
+        count: Option<usize>,
+    ) -> ColResult<Vec<u8>> {
+        let id = id.into();
         self.core
-            .read(|conn| fixed::read(conn, &meta(conn, id)?, start, count))
+            .read(|conn| fixed::read(conn, &meta(conn, &id)?, start, count))
     }
 
     /// Gather fixed-width rows at arbitrary `indices`.
-    pub fn take_fixed(&self, id: i64, indices: &[i64]) -> ColResult<Vec<u8>> {
+    pub fn take_fixed(&self, id: impl Into<ColumnId>, indices: &[i64]) -> ColResult<Vec<u8>> {
+        let id = id.into();
         self.core
-            .read(|conn| fixed::take(conn, &meta(conn, id)?, indices))
+            .read(|conn| fixed::take(conn, &meta(conn, &id)?, indices))
     }
 
     /// Overwrite fixed-width rows starting at `start`.
-    pub fn overwrite_fixed(&self, id: i64, start: usize, data: &[u8]) -> ColResult<()> {
+    pub fn overwrite_fixed(
+        &self,
+        id: impl Into<ColumnId>,
+        start: usize,
+        data: &[u8],
+    ) -> ColResult<()> {
+        let id = id.into();
         self.core
-            .write(|tx| fixed::overwrite(tx, &meta(tx, id)?, start, data))
+            .write(|tx| fixed::overwrite(tx, &meta(tx, &id)?, start, data))
     }
 
     /// Replace all fixed-width rows in column `id`.
-    pub fn replace_fixed(&self, id: i64, data: &[u8]) -> ColResult<()> {
+    pub fn replace_fixed(&self, id: impl Into<ColumnId>, data: &[u8]) -> ColResult<()> {
+        let id = id.into();
         self.core.write(|tx| {
-            let mut metadata = meta(tx, id)?;
-            tx.execute("DELETE FROM kvault_col_blocks WHERE col_id = ?1", [id])?;
+            let mut metadata = meta(tx, &id)?;
+            tx.execute("DELETE FROM kvault_col_blocks WHERE col_id = ?1", [id.number])?;
             metadata.length = 0;
             fixed::append(tx, &metadata, data)
         })
     }
 
     /// Append variable-width records given concatenated `data` and little-endian `u64` `offsets`.
-    pub fn append_variable(&self, id: i64, data: &[u8], offsets: &[u8]) -> ColResult<()> {
+    pub fn append_variable(
+        &self,
+        id: impl Into<ColumnId>,
+        data: &[u8],
+        offsets: &[u8],
+    ) -> ColResult<()> {
+        let id = id.into();
         let positions = varsize_ops::decode_offsets(offsets, data.len())?;
         self.core
-            .write(|tx| varsize_ops::append(tx, &meta(tx, id)?, data, &positions))
+            .write(|tx| varsize_ops::append(tx, &meta(tx, &id)?, data, &positions))
     }
 
     /// Append a slice of variable-width byte slices directly.
-    pub fn append_variable_slices(&self, id: i64, records: &[&[u8]]) -> ColResult<()> {
+    pub fn append_variable_slices(
+        &self,
+        id: impl Into<ColumnId>,
+        records: &[&[u8]],
+    ) -> ColResult<()> {
+        let id = id.into();
         if records.is_empty() {
             return Ok(());
         }
@@ -214,24 +241,25 @@ impl ColumnVault {
             positions.push(payload.len());
         }
         self.core
-            .write(|tx| varsize_ops::append(tx, &meta(tx, id)?, &payload, &positions))
+            .write(|tx| varsize_ops::append(tx, &meta(tx, &id)?, &payload, &positions))
     }
 
     /// Read variable-width records `[start .. start + count)` as `(payload, u64_le_offsets)`.
     pub fn read_variable(
         &self,
-        id: i64,
+        id: impl Into<ColumnId>,
         start: usize,
         count: Option<usize>,
     ) -> ColResult<(Vec<u8>, Vec<u8>)> {
+        let id = id.into();
         self.core
-            .read(|conn| varsize_ops::read(conn, &meta(conn, id)?, start, count))
+            .read(|conn| varsize_ops::read(conn, &meta(conn, &id)?, start, count))
     }
 
     /// Read variable-width records `[start .. start + count)` decoded into individual `Vec<u8>`.
     pub fn read_variable_vec(
         &self,
-        id: i64,
+        id: impl Into<ColumnId>,
         start: usize,
         count: Option<usize>,
     ) -> ColResult<Vec<Vec<u8>>> {
@@ -252,24 +280,31 @@ impl ColumnVault {
     }
 
     /// Replace all variable-width records in column `id`.
-    pub fn replace_variable(&self, id: i64, data: &[u8], offsets: &[u8]) -> ColResult<()> {
+    pub fn replace_variable(
+        &self,
+        id: impl Into<ColumnId>,
+        data: &[u8],
+        offsets: &[u8],
+    ) -> ColResult<()> {
+        let id = id.into();
         let positions = varsize_ops::decode_offsets(offsets, data.len())?;
         self.core.write(|tx| {
-            let mut metadata = meta(tx, id)?;
-            tx.execute("DELETE FROM kvault_col_blocks WHERE col_id = ?1", [id])?;
+            let mut metadata = meta(tx, &id)?;
+            tx.execute("DELETE FROM kvault_col_blocks WHERE col_id = ?1", [id.number])?;
             metadata.length = 0;
             varsize_ops::append(tx, &metadata, data, &positions)
         })
     }
 
     /// Return `(block_count, used_bytes, capacity_bytes)` for column `id`.
-    pub fn storage_info(&self, id: i64) -> ColResult<(usize, usize, usize)> {
+    pub fn storage_info(&self, id: impl Into<ColumnId>) -> ColResult<(usize, usize, usize)> {
+        let id = id.into();
         self.core.read(|conn| {
-            meta(conn, id)?;
+            meta(conn, &id)?;
             Ok(conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(used_bytes), 0), COALESCE(SUM(capacity_bytes), 0)
                  FROM kvault_col_blocks WHERE col_id = ?1",
-                params![id],
+                params![id.number],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)? as usize,
@@ -279,6 +314,24 @@ impl ColumnVault {
                 },
             )?)
         })
+    }
+}
+
+/// Names one column to `_ColumnVault`.
+#[cfg(feature = "python")]
+#[pyclass(frozen)]
+pub struct _ColumnId(ColumnId);
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl _ColumnId {
+    /// Whether the column was taken back with the batch that made it.
+    fn is_gone(&self) -> bool {
+        self.0.is_gone()
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.0.number == other.0.number && self.0.is_gone() == other.0.is_gone()
     }
 }
 
@@ -314,6 +367,11 @@ impl _ColumnVault {
         Ok(self.inner.core.opening()?.in_batch())
     }
 
+    /// Whether another thread or task has a batch open on the file.
+    fn has_batch_elsewhere(&self) -> PyResult<bool> {
+        Ok(self.inner.core.opening()?.has_batch_elsewhere())
+    }
+
     /// Begin a batch, or one nested in the open one. `who` names it to those who wait.
     fn batch(&self, py: Python<'_>, who: String) -> PyResult<_Batch> {
         let core = &self.inner.core;
@@ -344,16 +402,24 @@ impl _ColumnVault {
         dtype: &str,
         elem_size: usize,
         block_bytes: usize,
-    ) -> PyResult<i64> {
-        Ok(py.allow_threads(|| self.inner.create(name, dtype, elem_size, block_bytes))?)
+    ) -> PyResult<_ColumnId> {
+        Ok(py.allow_threads(|| {
+            let id = self.inner.create(name, dtype, elem_size, block_bytes)?;
+            self.inner.core.column(id).map(_ColumnId)
+        })?)
     }
 
-    fn info(&self, py: Python<'_>, name: &str) -> PyResult<ColumnInfo> {
-        Ok(py.allow_threads(|| self.inner.info(name))?)
+    /// The column of this name, its dtype and its block size.
+    fn info(&self, py: Python<'_>, name: &str) -> PyResult<(_ColumnId, String, usize)> {
+        Ok(py.allow_threads(|| {
+            let (id, dtype, _, _, block_bytes) = self.inner.info(name)?;
+            let id = self.inner.core.column(id)?;
+            Ok::<_, ColError>((_ColumnId(id), dtype, block_bytes))
+        })?)
     }
 
-    fn length(&self, py: Python<'_>, id: i64) -> PyResult<usize> {
-        Ok(py.allow_threads(|| self.inner.length(id))?)
+    fn length(&self, py: Python<'_>, id: &_ColumnId) -> PyResult<usize> {
+        Ok(py.allow_threads(|| self.inner.length(id.0.clone()))?)
     }
 
     fn list_columns(&self, py: Python<'_>) -> PyResult<Vec<(String, String, usize)>> {
@@ -364,8 +430,8 @@ impl _ColumnVault {
         Ok(py.allow_threads(|| self.inner.delete_column(name))?)
     }
 
-    fn clear(&self, py: Python<'_>, id: i64) -> PyResult<()> {
-        Ok(py.allow_threads(|| self.inner.clear(id))?)
+    fn clear(&self, py: Python<'_>, id: &_ColumnId) -> PyResult<()> {
+        Ok(py.allow_threads(|| self.inner.clear(id.0.clone()))?)
     }
 
     fn close(&self, py: Python<'_>) {
@@ -376,83 +442,99 @@ impl _ColumnVault {
         Ok(py.allow_threads(|| self.inner.checkpoint())?)
     }
 
-    fn append_fixed(&self, py: Python<'_>, id: i64, data: &Bound<'_, PyBytes>) -> PyResult<()> {
+    fn append_fixed(
+        &self,
+        py: Python<'_>,
+        id: &_ColumnId,
+        data: &Bound<'_, PyBytes>,
+    ) -> PyResult<()> {
         // Python bytes are immutable and stay alive while the GIL is released.
         let input = data.as_bytes();
-        Ok(py.allow_threads(|| self.inner.append_fixed(id, input))?)
+        Ok(py.allow_threads(|| self.inner.append_fixed(id.0.clone(), input))?)
     }
 
     #[pyo3(signature = (id, start=0, count=None))]
     fn read_fixed(
         &self,
         py: Python<'_>,
-        id: i64,
+        id: &_ColumnId,
         start: usize,
         count: Option<usize>,
     ) -> PyResult<Py<PyBytes>> {
-        let output = py.allow_threads(|| self.inner.read_fixed(id, start, count))?;
+        let output = py.allow_threads(|| self.inner.read_fixed(id.0.clone(), start, count))?;
         Ok(PyBytes::new(py, &output).unbind())
     }
 
-    fn take_fixed(&self, py: Python<'_>, id: i64, indices: Vec<i64>) -> PyResult<Py<PyBytes>> {
-        let output = py.allow_threads(|| self.inner.take_fixed(id, &indices))?;
+    fn take_fixed(
+        &self,
+        py: Python<'_>,
+        id: &_ColumnId,
+        indices: Vec<i64>,
+    ) -> PyResult<Py<PyBytes>> {
+        let output = py.allow_threads(|| self.inner.take_fixed(id.0.clone(), &indices))?;
         Ok(PyBytes::new(py, &output).unbind())
     }
 
     fn overwrite_fixed(
         &self,
         py: Python<'_>,
-        id: i64,
+        id: &_ColumnId,
         start: usize,
         data: &Bound<'_, PyBytes>,
     ) -> PyResult<()> {
         let input = data.as_bytes();
-        Ok(py.allow_threads(|| self.inner.overwrite_fixed(id, start, input))?)
+        Ok(py.allow_threads(|| self.inner.overwrite_fixed(id.0.clone(), start, input))?)
     }
 
     fn append_variable(
         &self,
         py: Python<'_>,
-        id: i64,
+        id: &_ColumnId,
         data: &Bound<'_, PyBytes>,
         offsets: &Bound<'_, PyBytes>,
     ) -> PyResult<()> {
         let input = data.as_bytes();
         let encoded = offsets.as_bytes();
-        Ok(py.allow_threads(|| self.inner.append_variable(id, input, encoded))?)
+        Ok(py.allow_threads(|| self.inner.append_variable(id.0.clone(), input, encoded))?)
     }
 
     #[pyo3(signature = (id, start=0, count=None))]
     fn read_variable(
         &self,
         py: Python<'_>,
-        id: i64,
+        id: &_ColumnId,
         start: usize,
         count: Option<usize>,
     ) -> PyResult<VariableBuffers> {
-        let (payload, offsets) = py.allow_threads(|| self.inner.read_variable(id, start, count))?;
+        let (payload, offsets) =
+            py.allow_threads(|| self.inner.read_variable(id.0.clone(), start, count))?;
         Ok((PyBytes::new(py, &payload).unbind(), PyBytes::new(py, &offsets).unbind()))
     }
 
-    fn replace_fixed(&self, py: Python<'_>, id: i64, data: &Bound<'_, PyBytes>) -> PyResult<()> {
+    fn replace_fixed(
+        &self,
+        py: Python<'_>,
+        id: &_ColumnId,
+        data: &Bound<'_, PyBytes>,
+    ) -> PyResult<()> {
         let input = data.as_bytes();
-        Ok(py.allow_threads(|| self.inner.replace_fixed(id, input))?)
+        Ok(py.allow_threads(|| self.inner.replace_fixed(id.0.clone(), input))?)
     }
 
     fn replace_variable(
         &self,
         py: Python<'_>,
-        id: i64,
+        id: &_ColumnId,
         data: &Bound<'_, PyBytes>,
         offsets: &Bound<'_, PyBytes>,
     ) -> PyResult<()> {
         let input = data.as_bytes();
         let encoded = offsets.as_bytes();
-        Ok(py.allow_threads(|| self.inner.replace_variable(id, input, encoded))?)
+        Ok(py.allow_threads(|| self.inner.replace_variable(id.0.clone(), input, encoded))?)
     }
 
-    fn storage_info(&self, py: Python<'_>, id: i64) -> PyResult<(usize, usize, usize)> {
-        Ok(py.allow_threads(|| self.inner.storage_info(id))?)
+    fn storage_info(&self, py: Python<'_>, id: &_ColumnId) -> PyResult<(usize, usize, usize)> {
+        Ok(py.allow_threads(|| self.inner.storage_info(id.0.clone()))?)
     }
 }
 

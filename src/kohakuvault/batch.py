@@ -53,48 +53,60 @@ def _who_am_i() -> str:
     return who
 
 
+def _end(opened, commit: bool) -> None:
+    try:
+        opened.end(commit)
+    except Exception as ex:
+        mapped = E.map_exception(ex)
+        if mapped is ex:
+            raise
+        raise mapped from ex
+
+
 class Batch:
-    """The writes of one ``with`` block, committed together at its end or not at all."""
+    """The writes of one ``with`` block, committed together at its end or not at all.
+
+    It may be entered again, also inside itself: each block is a batch of its own.
+    """
 
     __slots__ = ("_native", "_open")
 
     def __init__(self, native):
         self._native = native
-        self._open = None
+        # What each thread and task has open, the innermost last.
+        self._open = {}
 
     def __enter__(self):
         try:
-            self._open = self._native.batch(_who_am_i())
+            opened = self._native.batch(_who_am_i())
         except Exception as ex:
             mapped = E.map_exception(ex)
             if mapped is ex:
                 raise
             raise mapped from ex
+        self._open.setdefault((threading.get_ident(), _task_now()), []).append(opened)
         return self
 
     def commit(self) -> None:
         """Commit now; what follows in the block is written by itself."""
-        self._end(True)
-
-    def _end(self, commit: bool) -> None:
-        opened, self._open = self._open, None
-        if opened is None:
-            return
-        try:
-            opened.end(commit)
-        except Exception as ex:
-            mapped = E.map_exception(ex)
-            if mapped is ex:
-                raise
-            raise mapped from ex
+        opened = self._open.get((threading.get_ident(), _task_now()))
+        if opened:
+            _end(opened[-1], True)
 
     def __exit__(self, kind, value, traceback):
+        me = (threading.get_ident(), _task_now())
+        if me not in self._open:
+            # Entered elsewhere, as when a loop ends a block in another task.
+            me = next(reversed(self._open))
+        opened = self._open[me].pop()
+        if not self._open[me]:
+            del self._open[me]
         if kind is None:
-            self._end(True)
+            _end(opened, True)
             return
         # The error of the block is the one that counts.
         with contextlib.suppress(E.KohakuVaultError):
-            self._end(False)
+            _end(opened, False)
 
 
 _tell_tasks_apart(_task_now)

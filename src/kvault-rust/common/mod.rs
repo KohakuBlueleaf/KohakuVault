@@ -75,6 +75,23 @@ pub enum VaultError {
     OtherProcess(String),
 }
 
+impl VaultError {
+    /// The same error with `what` said before it.
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
+    pub(crate) fn about(self, what: &str) -> Self {
+        match self {
+            Self::Sqlite(error) => match error.sqlite_error().copied() {
+                Some(code) => {
+                    let message = Some(format!("{what}: {error}"));
+                    Self::Sqlite(rusqlite::Error::SqliteFailure(code, message))
+                }
+                None => Self::Sqlite(error),
+            },
+            other => other,
+        }
+    }
+}
+
 /// Whether another connection has the file locked.
 pub(crate) fn is_busy(error: &rusqlite::Error) -> bool {
     matches!(

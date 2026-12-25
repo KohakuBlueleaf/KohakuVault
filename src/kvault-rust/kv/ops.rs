@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 
 use super::_KVault;
 use super::autopacker::ValueKey;
-use super::cache::{delete_sql, SharedValue};
+use super::cache::{delete_sql, Entry, SharedValue};
 use crate::common::opening::Steps;
 use crate::common::VaultError;
 
@@ -38,8 +38,6 @@ impl _KVault {
         let data = Arc::new(self.values.pack_bytes_like(py, value)?);
         let opening = self.opening()?;
 
-        let group = opening.group_now();
-
         // Avoid a GIL round trip for uncontended memory-only cache admission.
         let admitted = match self.mutation_gate.try_read() {
             Ok(_mutation) if !opening.in_batch() => {
@@ -47,7 +45,7 @@ impl _KVault {
                 self.waiting.cache.try_lock().ok().and_then(|mut guard| {
                     let cache = guard.as_mut()?;
                     cache
-                        .admit(&key, Some(Arc::clone(&data)), group)
+                        .insert(&key, &data)
                         .ok()
                         .map(|()| cache.should_flush())
                 })
@@ -61,7 +59,7 @@ impl _KVault {
             return Ok(());
         }
         py.allow_threads(|| {
-            if self.let_wait(&opening, &key, Some(Arc::clone(&data)))? {
+            if self.let_wait(&opening, &key, Entry::Value(Arc::clone(&data)))? {
                 return Ok(());
             }
             self.write_direct(&opening, &key, &data)
@@ -81,7 +79,7 @@ impl _KVault {
     /// The stored bytes of `key`, waiting ones first.
     pub(crate) fn current(&self, key: &[u8]) -> Result<Option<SharedValue>, VaultError> {
         match self.waiting_entry(&*self.opening()?, key) {
-            Some(entry) => Ok(entry),
+            Some(entry) => Ok(entry.into_value()),
             None => self.stored(key),
         }
     }
@@ -91,7 +89,10 @@ impl _KVault {
         let key = to_key_bytes(py, key)?;
         // A value that waits is there without a GIL round trip.
         let quick = match self.waiting.cache.try_lock() {
-            Ok(cache) => cache.as_ref().and_then(|cache| cache.look(&key)).flatten(),
+            Ok(cache) => cache
+                .as_ref()
+                .and_then(|cache| cache.look(&key))
+                .and_then(Entry::into_value),
             Err(_) => None,
         };
         if let Some(value) = quick {
@@ -115,7 +116,7 @@ impl _KVault {
                 if self.current(&key)?.is_none() {
                     return Ok(false);
                 }
-                if self.let_wait(&opening, &key, None)? {
+                if self.let_wait(&opening, &key, Entry::deletion())? {
                     return Ok(true);
                 }
             }
@@ -126,7 +127,7 @@ impl _KVault {
                     .prepare_cached(&delete_sql(&self.table))?
                     .execute([&key])?;
                 writing.wrote(&self.waiting, &key);
-                Ok(waited.map_or(deleted > 0, |entry| entry.is_some()))
+                Ok(waited.map_or(deleted > 0, |entry| entry.value().is_some()))
             })
         })?)
     }
@@ -141,7 +142,7 @@ impl _KVault {
         let key = to_key_bytes(py, key)?;
         Ok(py.allow_threads(|| -> Result<bool, VaultError> {
             if let Some(entry) = self.waiting_entry(&*self.opening()?, &key) {
-                return Ok(entry.is_some());
+                return Ok(entry.value().is_some());
             }
             self.with_point_reader(|conn| {
                 let sql = format!("SELECT 1 FROM {} WHERE key = ?1", self.table);

@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes};
 use rusqlite::{params, Connection};
 
-use super::cache::upsert_sql;
+use super::cache::{upsert_sql, Entry};
 use super::compress::{expand, is_compressed};
 use super::header::HEADER_SIZE;
 use super::{_KVault, ops::to_key_bytes};
@@ -204,8 +204,10 @@ impl _KVault {
         py.allow_threads(move || {
             let opening = self.opening()?;
             match self.waiting_entry(&opening, &key) {
-                Some(Some(value)) => return self.write_stored(&writer, &value, chunk),
-                Some(None) => return Err(VaultError::NotFound("Key not found".into()).into()),
+                Some(Entry::Value(value)) => return self.write_stored(&writer, &value, chunk),
+                Some(Entry::Deletion(_)) => {
+                    return Err(VaultError::NotFound("Key not found".into()).into())
+                }
                 None => {}
             }
             let read = |conn: &Connection| -> PyResult<usize> {

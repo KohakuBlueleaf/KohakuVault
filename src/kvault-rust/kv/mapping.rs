@@ -22,7 +22,7 @@ impl _KVault {
         key: &[u8],
     ) -> Result<Option<SharedValue>, VaultError> {
         if let Some(entry) = self.waiting_entry(opening, key) {
-            return Ok(entry);
+            return Ok(entry.into_value());
         }
         let sql = format!("SELECT value FROM {} WHERE key=?1", self.table);
         let mut find = writing.prepare_cached(&sql)?;

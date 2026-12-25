@@ -253,8 +253,9 @@ def test_rows_wait_for_one_commit_and_are_told_after_it(tmp_path):
     with vault.batch():
         a["0"] = "batch"
         a["5"] = 5
-        assert a["0"] == "batch" and told == [({"a": [b"0"]}, 5)]
-    assert told[1:] == [({"a": [b"0", b"5"]}, 6)]
+        # A listener that writes would otherwise write into the batch.
+        assert a["0"] == "batch" and told == []
+    assert told == [({"a": [b"0"]}, 6), ({"a": [b"0", b"5"]}, 6)]
     unsubscribe()
     with vault.batch() as batch:
         a["6"] = 6

@@ -2,7 +2,8 @@
 //!
 //! The full-text tokenizer keeps a run of Chinese, Japanese or Korean characters as one
 //! word. In a table with [`Words::Cjk`] the stored text carries a break beside each such
-//! character, so that any part of a sentence is found; a query is broken the same way.
+//! character, so that any part of a sentence is found; a query is broken the same way. A
+//! text that has such breaks of its own keeps them: there, one more is stored.
 
 use std::borrow::Cow;
 
@@ -49,27 +50,12 @@ impl Words {
         }
     }
 
-    /// The stored form of a text or a query. Breaks that are there are not doubled.
+    /// The stored form of a text or a query.
     pub(crate) fn split(self, text: &str) -> Cow<'_, str> {
         if self == Self::Plain || !text.contains(is_cjk) {
             return Cow::Borrowed(text);
         }
-        let mut result = String::with_capacity(text.len() * 2);
-        let mut ends_with_break = false;
-        let mut rest = text.chars().peekable();
-        while let Some(c) = rest.next() {
-            let cjk = is_cjk(c);
-            if cjk && !ends_with_break {
-                result.push(BREAK);
-            }
-            result.push(c);
-            ends_with_break = c == BREAK;
-            if cjk && rest.peek() != Some(&BREAK) {
-                result.push(BREAK);
-                ends_with_break = true;
-            }
-        }
-        Cow::Owned(result)
+        Cow::Owned(with_breaks(text, Breaks::Add, |_| false))
     }
 
     /// The text behind its stored form.
@@ -77,29 +63,64 @@ impl Words {
         if self == Self::Plain || !text.contains(BREAK) {
             return text;
         }
-        let mut result = String::with_capacity(text.len());
-        let mut after_cjk = false;
-        let mut rest = text.chars().peekable();
-        while let Some(c) = rest.next() {
-            // A break elsewhere belongs to the text.
-            if c == BREAK && (after_cjk || rest.peek().is_some_and(|next| is_cjk(*next))) {
-                after_cjk = false;
-                continue;
-            }
-            after_cjk = is_cjk(c);
-            result.push(c);
-        }
-        result
+        with_breaks(&text, Breaks::Remove, |_| false)
     }
 
-    /// A piece of a text with marks put into it, without any break.
+    /// A piece of a stored text in which [`MARKS`] stand around what was found; `marks`
+    /// take their place.
     #[cfg(feature = "python")]
-    pub(crate) fn join_snippet(self, text: String) -> String {
-        if self == Self::Plain {
-            return text;
-        }
-        text.replace(BREAK, "")
+    pub(crate) fn join_snippet(self, piece: String, marks: [&str; 2]) -> String {
+        let piece = match self {
+            Self::Plain => piece,
+            Self::Cjk => with_breaks(&piece, Breaks::Remove, |c| MARKS.contains(&c)),
+        };
+        piece
+            .replace(MARKS[0], marks[0])
+            .replace(MARKS[1], marks[1])
     }
+}
+
+/// Characters that no text has, to tell the marks of a snippet from the text.
+#[cfg(feature = "python")]
+pub(crate) const MARKS: [char; 2] = ['\u{fdd0}', '\u{fdd1}'];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Breaks {
+    Add,
+    Remove,
+}
+
+/// `text` with one break more, or one less, beside each CJK character. What `is_mark`
+/// tells does not count as a character.
+fn with_breaks(text: &str, change: Breaks, is_mark: impl Fn(char) -> bool) -> String {
+    let mut result = String::with_capacity(text.len() * 2);
+    let mut after_cjk = false;
+    let mut rest = text;
+    loop {
+        // Up to the next character: breaks, and marks among them.
+        let end = rest
+            .find(|c| c != BREAK && !is_mark(c))
+            .unwrap_or(rest.len());
+        let (between, left) = rest.split_at(end);
+        let next = left.chars().next();
+        let beside_cjk = after_cjk || next.is_some_and(is_cjk);
+        let mut left_out = beside_cjk && change == Breaks::Remove;
+        for c in between.chars() {
+            if c == BREAK && left_out {
+                left_out = false;
+            } else {
+                result.push(c);
+            }
+        }
+        if beside_cjk && change == Breaks::Add {
+            result.push(BREAK);
+        }
+        let Some(next) = next else { break };
+        result.push(next);
+        after_cjk = is_cjk(next);
+        rest = &left[next.len_utf8()..];
+    }
+    result
 }
 
 #[cfg(test)]
@@ -114,11 +135,15 @@ mod tests {
             "a生b物c",
             "カタカナ と 한국어",
             "zero\u{200b}width",
+            "生\u{200b}態 a\u{200b}瓶",
+            "\u{200b}\u{200b}生\u{200b}\u{200b}\u{200b}物\u{200b}",
+            "\u{200b}",
             "",
         ] {
             let split = Words::Cjk.split(text).into_owned();
             assert_eq!(Words::Cjk.join(split.clone()), text);
-            assert_eq!(Words::Cjk.split(&split), split, "split twice");
+            // A program that breaks its text up itself gets back what it wrote.
+            assert_eq!(Words::Cjk.join(Words::Cjk.split(&split).into_owned()), split);
         }
     }
 

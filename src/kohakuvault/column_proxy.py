@@ -1,10 +1,13 @@
 """Buffer-oriented columns backed by transactional SQLite blocks."""
 
+import atexit
 import operator
 import os
 import struct
+import sys
 import threading
 import warnings
+import weakref
 from collections.abc import Iterator, MutableSequence
 from contextlib import contextmanager
 
@@ -48,7 +51,7 @@ class _ColumnState:
 class Column(MutableSequence):
     """A typed column with scalar convenience and contiguous batch operations."""
 
-    def __init__(self, vault, col_id: int, name: str, codec: ColumnCodec, block_bytes: int):
+    def __init__(self, vault, col_id, name: str, codec: ColumnCodec, block_bytes: int):
         self._vault = vault._state
         self._inner = vault._inner
         self._col_id = col_id
@@ -69,12 +72,22 @@ class Column(MutableSequence):
     def name(self) -> str:
         return self._name
 
+    def _check_open(self) -> None:
+        self._vault._check_open()
+        if self._col_id.is_gone():
+            raise E.NotFound(self._name)
+
+    def _check_writable(self) -> None:
+        self._vault._check_writable()
+        if self._col_id.is_gone():
+            raise E.NotFound(self._name)
+
     @property
     def dtype(self) -> str:
         return self._dtype
 
     def __len__(self) -> int:
-        self._vault._check_open()
+        self._check_open()
         with self._lock:
             return self._inner.length(self._col_id) + self._pending_rows
 
@@ -91,7 +104,7 @@ class Column(MutableSequence):
         return index
 
     def _read_ready(self) -> None:
-        self._vault._check_open()
+        self._check_open()
         # Reads on a buffering writer publish its pending rows first.
         if self._cache_enabled or self._pending_rows:
             self.flush_cache()
@@ -188,9 +201,9 @@ class Column(MutableSequence):
         A thread that has a batch open waits for the column while it holds the file, so
         nobody waits for the file while holding the column.
         """
-        self._vault._check_writable()
+        self._check_writable()
         with Batch(self._inner) as batch, self._lock:
-            self._vault._check_writable()
+            self._check_writable()
             yield
             batch.commit()
 
@@ -213,21 +226,11 @@ class Column(MutableSequence):
     def _queue(self, payload: bytes, offsets: bytes | None, count: int) -> None:
         cost = len(payload) + (count * 8 if offsets is not None else 0)
         # What a batch writes is taken back with it, so it does not wait here.
-        buffers = self._cache_enabled and not self._inner.in_batch()
-        while buffers and cost <= self._cap_bytes:
-            with self._lock:
-                # Recheck after serialization and acquiring the column lock.
-                self._vault._check_writable()
-                if count == 0:
-                    return
-                fits = self._buffer_bytes() + cost <= self._cap_bytes
-                full = not fits or self._keep(payload, offsets, count)
-            if full:
-                self.flush_cache()
-            if fits:
-                return
+        if self._cache_enabled and cost <= self._cap_bytes and not self._inner.in_batch():
+            self._let_wait(payload, offsets, count, cost)
+            return
         with self._lock:
-            self._vault._check_writable()
+            self._check_writable()
             waiting = self._pending_rows
         if count == 0:
             return
@@ -239,14 +242,46 @@ class Column(MutableSequence):
             self.flush_cache()
             self._commit(payload, offsets)
 
+    def _let_wait(self, payload: bytes, offsets: bytes | None, count: int, cost: int) -> None:
+        """Buffer rows, and flush once enough wait.
+
+        An error means that these rows were not taken. A flush that fails after they were
+        is told to whoever appends next.
+        """
+        flushed = False
+        while True:
+            with self._lock:
+                # Recheck after serialization and acquiring the column lock.
+                self._check_writable()
+                if count == 0:
+                    return
+                size = self._buffer_bytes()
+                fits = size + cost <= self._cap_bytes
+                if fits and (flushed or size < self._flush_threshold):
+                    full = self._keep(payload, offsets, count)
+                    break
+            # Nobody waits for a batch of somebody else while there is room.
+            if not fits or not self._inner.has_batch_elsewhere():
+                try:
+                    self.flush_cache()
+                except E.DatabaseBusy:
+                    if not fits:
+                        raise
+            flushed = True
+        if full and not flushed and not self._inner.has_batch_elsewhere():
+            try:
+                self.flush_cache()
+            except Exception:
+                pass
+
     def append(self, value) -> None:
-        self._vault._check_writable()
+        self._check_writable()
         payload = self._codec.pack_one(value)
         offsets = struct.pack("<QQ", 0, len(payload)) if not self._elem_size else None
         self._queue(payload, offsets, 1)
 
     def extend(self, values) -> None:
-        self._vault._check_writable()
+        self._check_writable()
         payload, offsets, count = self._codec.pack_batch(values)
         self._queue(payload, offsets, count)
 
@@ -308,7 +343,7 @@ class Column(MutableSequence):
             self._inner.clear(self._col_id)
 
     def enable_cache(self, cap_bytes: int = 8 << 20, flush_threshold: int | None = None) -> None:
-        self._vault._check_writable()
+        self._check_writable()
         if cap_bytes <= 0 or (flush_threshold is not None and flush_threshold <= 0):
             raise ValueError("Cache sizes must be positive")
         self.flush_cache()
@@ -318,7 +353,7 @@ class Column(MutableSequence):
             self._cache_enabled = True
 
     def flush_cache(self) -> int:
-        self._vault._check_open()
+        self._check_open()
         with self._lock:
             if not self._pending_rows:
                 return 0
@@ -394,6 +429,22 @@ class VarSizeColumn(Column):
     """Variable-width column using bounded payload blocks and u64 offsets."""
 
 
+# Those whose rows are written when the interpreter ends.
+_open_vaults = weakref.WeakSet()
+
+
+@atexit.register
+def _flush_open_vaults() -> None:
+    for vault in list(_open_vaults):
+        if vault._closed or vault._process != os.getpid():
+            continue
+        try:
+            vault._stop_worker()
+            vault.flush_cache()
+        except Exception as error:
+            warnings.warn(f"Rows of {vault!r} were not written: {error}", ResourceWarning)
+
+
 class ColumnVault:
     """Column catalog sharing a SQLite file with KV and vector vaults.
 
@@ -438,6 +489,7 @@ class ColumnVault:
         self._pause_flush = 0
         self._daemon_stop = threading.Event()
         self._daemon_thread = None
+        _open_vaults.add(self)
 
     @property
     def _closed(self) -> bool:
@@ -480,7 +532,7 @@ class ColumnVault:
         self._check_open()
         with self._lock:
             try:
-                col_id, dtype, _, _, block_bytes = self._inner.info(name)
+                col_id, dtype, block_bytes = self._inner.info(name)
             except KeyError as error:
                 raise E.NotFound(name) from error
             cached = self._columns.get(name)
@@ -511,11 +563,18 @@ class ColumnVault:
         self._check_writable()
         with Batch(self._inner), self._lock:
             column = self._columns.get(name)
-            if column is not None:
+            there = column is not None and not column._col_id.is_gone()
+            if there:
                 column.flush_cache()
             deleted = self._inner.delete_column(name)
             self._columns.pop(name, None)
+            if there:
+                self._inner.when_undone(lambda: self._bring_back(column))
             return deleted
+
+    def _bring_back(self, column: Column) -> None:
+        with self._lock:
+            self._columns[column.name] = column
 
     def checkpoint(self) -> tuple[int, int, int]:
         self._check_writable()
@@ -534,15 +593,15 @@ class ColumnVault:
         if flush_interval is not None and flush_interval <= 0:
             raise ValueError("flush_interval must be positive")
         with self._lock:
-            columns = list(self._columns.values())
+            columns = self._known_columns()
             self._cache_config = (cap_bytes, flush_threshold)
         for column in columns:
             column.enable_cache(cap_bytes, flush_threshold)
         if flush_interval is not None and self._daemon_thread is None:
             self._daemon_stop.clear()
             self._daemon_thread = threading.Thread(
-                target=self._flush_worker,
-                args=(flush_interval,),
+                target=_flush_worker,
+                args=(weakref.ref(self), self._daemon_stop, flush_interval),
                 daemon=True,
             )
             self._daemon_thread.start()
@@ -551,33 +610,55 @@ class ColumnVault:
         self._daemon_stop.set()
         worker = self._daemon_thread
         if worker is not None:
-            worker.join()
+            # The worker itself can be the last to refer to this vault, and no thread goes
+            # on once the interpreter ends.
+            if worker is not threading.current_thread() and not sys.is_finalizing():
+                worker.join()
             self._daemon_thread = None
 
-    def _flush_worker(self, interval: float) -> None:
-        while not self._daemon_stop.wait(interval):
-            with self._lock:
-                paused = self._pause_flush > 0
-            if not paused:
-                try:
-                    self.flush_cache()
-                except Exception as error:
-                    if isinstance(error, E.DatabaseBusy) and error.holder is not None:
-                        continue  # A batch is open; the rows go on waiting.
-                    self._state.error = error
-                    return
+    def _flush_in_time(self) -> bool:
+        """Flush for the worker, and tell whether it goes on."""
+        with self._lock:
+            paused = self._pause_flush > 0
+        if paused:
+            return True
+        try:
+            self.flush_cache()
+        except Exception as error:
+            if isinstance(error, E.DatabaseBusy) and error.holder is not None:
+                return True  # A batch is open; the rows go on waiting.
+            self._state.error = error
+            return False
+        return True
+
+    def _known_columns(self) -> list[Column]:
+        """The columns in use, without those that were taken back with their batch."""
+        with self._lock:
+            for name, column in list(self._columns.items()):
+                if column._col_id.is_gone():
+                    del self._columns[name]
+            return list(self._columns.values())
 
     def flush_cache(self) -> int:
+        """Write what waits, column by column; the error of one does not stop the others."""
         self._check_open()
-        with self._lock:
-            columns = list(self._columns.values())
-        return sum(column.flush_cache() for column in columns)
+        size, problem = 0, None
+        for column in self._known_columns():
+            try:
+                size += column.flush_cache()
+            except E.DatabaseBusy:
+                raise
+            except Exception as error:
+                problem = problem or error
+        if problem is not None:
+            raise problem
+        return size
 
     def disable_cache(self) -> None:
         self._stop_worker()
         self._check_open()
         with self._lock:
-            columns = list(self._columns.values())
+            columns = self._known_columns()
             self._cache_config = None
         for column in columns:
             column.disable_cache()
@@ -636,3 +717,12 @@ class ColumnVault:
 
     def __repr__(self) -> str:
         return f"ColumnVault({self._path!r}, closed={self._closed})"
+
+
+def _flush_worker(vault: weakref.ref, stop: threading.Event, interval: float) -> None:
+    """Flush a vault every ``interval`` seconds as long as somebody refers to it."""
+    while not stop.wait(interval):
+        found = vault()
+        if found is None or not found._flush_in_time():
+            return
+        del found

@@ -121,7 +121,7 @@ fn what_is_taken_back_leaves_nothing_but_its_tables() {
 }
 
 #[test]
-fn a_flush_is_one_commit_for_all_tables_or_none() {
+fn a_flush_leaves_only_the_rows_of_a_refused_table() {
     let folder = Folder::new("flush");
     let opening = Opening::join(&folder.file("a.db"), Wish::plain(false)).unwrap();
     let (a, b) = (table(&opening, "a"), table(&opening, "b"));
@@ -135,60 +135,28 @@ fn a_flush_is_one_commit_for_all_tables_or_none() {
             .unwrap()
             .as_mut()
             .unwrap()
-            .admit(key, entry, opening.group_now())
+            .admit(key, entry)
             .unwrap();
     };
-    admit(&a, b"1", Some(Arc::new(vec![1])));
-    admit(&b, b"gone", None);
+    admit(&a, b"1", Entry::Value(Arc::new(vec![1])));
+    admit(&b, b"gone", Entry::deletion());
     let refuse = |sql: &str| {
         opening
             .write(SHORT, Steps::Several, |conn| Ok::<_, VaultError>(conn.execute_batch(sql)?))
             .unwrap();
     };
     refuse("CREATE TRIGGER refuse BEFORE DELETE ON b BEGIN SELECT RAISE(ABORT, 'refused'); END");
-    assert!(opening.flush(SHORT, &opening.kvs(), false).is_err());
-    assert_eq!((count(&opening, "a"), count(&opening, "b")), (0, 1));
-    assert!(!a.is_empty() && !b.is_empty());
+    let flushed = opening.flush(SHORT, &opening.kvs(), false).unwrap();
+    let refused = flushed.all().unwrap_err().to_string();
+    assert!(refused.contains("waits for b") && refused.contains("refused"), "{refused}");
+    assert_eq!((count(&opening, "a"), count(&opening, "b")), (1, 1));
+    assert!(a.is_empty() && !b.is_empty());
 
     refuse("DROP TRIGGER refuse");
-    assert_eq!(opening.flush(SHORT, &opening.kvs(), false).unwrap(), 2);
+    let flushed = opening.flush(SHORT, &opening.kvs(), false).unwrap();
+    assert_eq!(flushed.all().unwrap(), 1);
     assert_eq!((count(&opening, "a"), count(&opening, "b")), (1, 0));
     assert!(a.is_empty() && b.is_empty());
-}
-
-#[test]
-fn a_group_is_written_after_its_end_and_others_before() {
-    let folder = Folder::new("group");
-    let opening = Opening::join(&folder.file("a.db"), Wish::plain(false)).unwrap();
-    let (a, b) = (table(&opening, "a"), table(&opening, "b"));
-    for kv in [&a, &b] {
-        *kv.cache.lock().unwrap() = Some(KvCache::new(1000, 1000));
-    }
-    let admit = |kv: &Waiting, key: &[u8]| {
-        let mut cache = kv.cache.lock().unwrap();
-        let (group, value) = (opening.group_now(), Some(Arc::new(vec![1])));
-        cache.as_mut().unwrap().admit(key, value, group).unwrap();
-    };
-    let group = opening.begin_group(false);
-    admit(&a, b"1");
-    let within = opening.begin_group(false);
-    admit(&b, b"1");
-    drop(within);
-    let apart = opening.begin_group(true);
-    admit(&b, b"apart");
-    drop(apart);
-    assert!(opening.begin_batch(SHORT, "me".into(), true).is_err());
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            admit(&a, b"other");
-            assert_eq!(opening.flush(SHORT, &opening.kvs(), false).unwrap(), 2);
-        });
-    });
-    assert_eq!((count(&opening, "a"), count(&opening, "b")), (1, 1));
-    assert_eq!(opening.flush(SHORT, &opening.kvs(), false).unwrap(), 0);
-    drop(group);
-    assert_eq!(opening.flush(SHORT, &opening.kvs(), false).unwrap(), 2);
-    assert_eq!((count(&opening, "a"), count(&opening, "b")), (2, 2));
 }
 
 #[test]

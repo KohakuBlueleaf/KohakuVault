@@ -34,7 +34,7 @@ pub(crate) fn tell_tasks_apart(task_now: fn() -> u64) {
     let _ = TASK_NOW.set(task_now);
 }
 
-pub(super) fn this_task() -> u64 {
+fn this_task() -> u64 {
     TASK_NOW.get().map_or(0, |task_now| task_now())
 }
 
@@ -203,6 +203,12 @@ impl Gate {
         state.thread = this_thread();
         state.working = true;
         Some(Entered::Alone)
+    }
+
+    /// Whether nobody has the turn, told without waiting.
+    #[cfg(feature = "python")]
+    pub(crate) fn is_free(&self) -> bool {
+        self.state.try_lock().is_some_and(|state| state.thread == 0)
     }
 
     /// Give back what [`Self::enter`] gave.
