@@ -4,11 +4,14 @@ use std::cell::RefCell;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes};
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, Connection};
 
-use crate::common::{open_blob, VaultError};
-
+use super::cache::upsert_sql;
+use super::compress::{expand, is_compressed};
+use super::header::HEADER_SIZE;
 use super::{_KVault, ops::to_key_bytes};
+use crate::common::opening::Steps;
+use crate::common::{open_blob, VaultError};
 
 thread_local! {
     static CALLBACK_VAULTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -19,6 +22,18 @@ struct StreamError(PyErr);
 impl From<rusqlite::Error> for StreamError {
     fn from(error: rusqlite::Error) -> Self {
         Self(VaultError::from(error).into())
+    }
+}
+
+impl From<VaultError> for StreamError {
+    fn from(error: VaultError) -> Self {
+        Self(error.into())
+    }
+}
+
+impl From<PyErr> for StreamError {
+    fn from(error: PyErr) -> Self {
+        Self(error)
     }
 }
 
@@ -100,48 +115,79 @@ impl _KVault {
                 "stream size exceeds SQLite BLOB limit",
             ));
         }
+        let who: String = py
+            .import("threading")?
+            .call_method0("current_thread")?
+            .getattr("name")?
+            .extract()?;
         let reader = reader.clone().unbind();
         py.allow_threads(move || {
-            let _mutation = self.mutation_gate.write().unwrap();
             self.ensure_open()?;
-            let mut conn = self.connection()?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(VaultError::from)?;
-            tx.execute(
-                &format!("INSERT INTO {}(key, value) VALUES (?1, zeroblob(?2)) ON CONFLICT(key) DO UPDATE SET value=excluded.value", self.table),
-                params![&key, size as i64],
-            ).map_err(VaultError::from)?;
-
-            if size > 0 {
-                let rowid: i64 = tx.query_row(
-                    &format!("SELECT rowid FROM {} WHERE key=?1", self.table),
-                    [&key], |row| row.get(0),
-                ).map_err(VaultError::from)?;
-                let mut blob = open_blob(&tx, &self.table, "value", rowid, false)?;
-                let mut written = 0;
-                while written < size {
-                    let requested = chunk.min(size - written);
-                    let data = self.stream_callback(|py| {
-                        let result = reader.bind(py).call_method1("read", (requested,))?;
-                        let bytes = result.downcast::<PyBytes>().map_err(|_| {
-                            pyo3::exceptions::PyTypeError::new_err("reader.read() must return bytes")
-                        })?;
-                        if bytes.as_bytes().len() > requested {
-                            return Err(pyo3::exceptions::PyValueError::new_err("reader.read() returned more bytes than requested"));
-                        }
-                        Ok(bytes.as_bytes().to_vec())
-                    })?;
-                    if data.is_empty() {
-                        return Err(VaultError::Py(format!("short write: wrote {written} of {size} bytes")).into());
+            let opening = self.opening()?;
+            // The value is written in place as it comes, so it is stored as it is.
+            opening
+                .write(self.patience, Steps::Several, |writing| -> Result<(), StreamError> {
+                    opening.announce_stream(format!("thread '{who}'"));
+                    let sql = upsert_sql(&self.table).replace("?2", "zeroblob(?2)");
+                    writing.execute(&sql, params![&key, size as i64])?;
+                    if size > 0 {
+                        let rowid: i64 = writing.query_row(
+                            &format!("SELECT rowid FROM {} WHERE key=?1", self.table),
+                            [&key],
+                            |row| row.get(0),
+                        )?;
+                        let moved = || opening.stream_moved();
+                        self.fill_blob(writing, rowid, &reader, size, chunk, moved)?;
                     }
-                    blob.write_at(&data, written).map_err(VaultError::from)?;
-                    written += data.len();
-                }
-            }
-            // BLOB handles are closed before publication; failed transactions retain pending values.
-            tx.commit().map_err(VaultError::from)?;
-            self.remove_pending(&key);
-            Ok(())
+                    writing.wrote(&self.waiting, &key);
+                    Ok(())
+                })
+                .map_err(|error| error.0)
         })
+    }
+
+    fn fill_blob(
+        &self,
+        conn: &Connection,
+        rowid: i64,
+        reader: &Py<PyAny>,
+        size: usize,
+        chunk: usize,
+        moved: impl Fn(),
+    ) -> PyResult<()> {
+        let mut blob = open_blob(conn, &self.table, "value", rowid, false)?;
+        let mut written = 0;
+        while written < size {
+            let requested = chunk.min(size - written);
+            let data = self.stream_callback(|py| {
+                let result = reader.bind(py).call_method1("read", (requested,))?;
+                let bytes = result.downcast::<PyBytes>().map_err(|_| {
+                    pyo3::exceptions::PyTypeError::new_err("reader.read() must return bytes")
+                })?;
+                if bytes.as_bytes().len() > requested {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "reader.read() returned more bytes than requested",
+                    ));
+                }
+                Ok(bytes.as_bytes().to_vec())
+            })?;
+            if data.is_empty() {
+                let message = format!("short write: wrote {written} of {size} bytes");
+                return Err(VaultError::Py(message).into());
+            }
+            blob.write_at(&data, written).map_err(VaultError::from)?;
+            written += data.len();
+            moved();
+        }
+        Ok(())
+    }
+
+    fn write_stored(&self, writer: &Py<PyAny>, stored: &[u8], chunk: usize) -> PyResult<usize> {
+        let value = expand(stored).map_err(pyo3::exceptions::PyValueError::new_err)?;
+        for bytes in value.chunks(chunk) {
+            self.write_stream_chunk(writer, bytes)?;
+        }
+        Ok(value.len())
     }
 
     pub(crate) fn get_to_file_impl(
@@ -156,19 +202,13 @@ impl _KVault {
         let chunk = self.stream_chunk(chunk_size)?;
         let writer = writer.clone().unbind();
         py.allow_threads(move || {
-            let cached = self
-                .cache
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|cache| cache.get(&key));
-            if let Some(value) = cached {
-                for bytes in value.chunks(chunk) {
-                    self.write_stream_chunk(&writer, bytes)?;
-                }
-                return Ok(value.len());
+            let opening = self.opening()?;
+            match self.waiting_entry(&opening, &key) {
+                Some(Some(value)) => return self.write_stored(&writer, &value, chunk),
+                Some(None) => return Err(VaultError::NotFound("Key not found".into()).into()),
+                None => {}
             }
-            let read = |conn: &rusqlite::Connection| -> PyResult<usize> {
+            let read = |conn: &Connection| -> PyResult<usize> {
                 let (rowid, size): (i64, usize) = conn
                     .query_row(
                         &format!("SELECT rowid, LENGTH(value) FROM {} WHERE key=?1", self.table),
@@ -183,6 +223,15 @@ impl _KVault {
                     })?;
                 if size > 0 {
                     let blob = open_blob(conn, &self.table, "value", rowid, true)?;
+                    let mut start = [0; HEADER_SIZE];
+                    if size >= HEADER_SIZE {
+                        blob.read_at(&mut start, 0).map_err(VaultError::from)?;
+                    }
+                    if is_compressed(&start) {
+                        let mut stored = vec![0; size];
+                        blob.read_at(&mut stored, 0).map_err(VaultError::from)?;
+                        return self.write_stored(&writer, &stored, chunk);
+                    }
                     let mut buffer = vec![0; chunk.min(size)];
                     let mut offset = 0;
                     while offset < size {
@@ -201,17 +250,9 @@ impl _KVault {
                 }
                 Ok(size)
             };
-            if let Some(readers) = &self.readers {
-                readers
-                    .read::<_, StreamError>(|conn| read(conn).map_err(StreamError))
-                    .map_err(|error| error.0)
-            } else {
-                let conn = self.connection()?;
-                let tx = conn.unchecked_transaction().map_err(VaultError::from)?;
-                let result = read(&tx);
-                tx.rollback().map_err(VaultError::from)?;
-                result
-            }
+            opening
+                .read(self.patience, true, |conn| read(conn).map_err(StreamError))
+                .map_err(|error| error.0)
         })
     }
 }

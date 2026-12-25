@@ -5,7 +5,42 @@ This file provides type hints for the compiled PyO3 extension,
 enabling IDE autocomplete and static type checking.
 """
 
-from typing import Any, BinaryIO, Optional
+from typing import Any, BinaryIO, Callable, Optional
+
+def _tell_tasks_apart(task_now: Callable[[], int]) -> None: ...
+def _before_fork() -> None: ...
+def _after_fork(in_child: bool) -> None: ...
+
+class _Batch:
+    def end(self, commit: bool) -> None:
+        """Commit, or take everything back. A second call does nothing."""
+        ...
+
+class _Vault:
+    """One opening of a file; tables of it take it as their `vault`."""
+
+    def __init__(
+        self,
+        path: str,
+        read_only: bool = False,
+        enable_wal: bool = True,
+        page_size: int = 32768,
+        cache_kb: int = 8192,
+        mmap_size: int = 0,
+        reader_cache_kb: int = 8192,
+        reader_idle_limit: int = 8,
+        busy_seconds: float = 5.0,
+    ) -> None: ...
+    def batch(self, who: str) -> _Batch: ...
+    def in_batch(self) -> bool: ...
+    def flush(self) -> int: ...
+    def waiting(self) -> dict[str, list[bytes]]: ...
+    def on_commit(self, listener: Callable[[dict[str, list[bytes]]], None]) -> int: ...
+    def off_commit(self, number: int) -> None: ...
+    def checkpoint(self) -> int: ...
+    def optimize(self) -> None: ...
+    def reader_pool_stats(self) -> tuple[int, int]: ...
+    def close(self, discard: bool = False) -> None: ...
 
 class _KVault:
     """
@@ -26,6 +61,8 @@ class _KVault:
         read_only: bool = False,
         reader_cache_kb: int = 8192,
         reader_idle_limit: int = 8,
+        compress: bool | None = None,
+        vault: _Vault | None = None,
     ) -> None:
         """
         Initialize a new KVault database.
@@ -46,14 +83,21 @@ class _KVault:
             Memory-mapped I/O size in bytes.
         cache_kb : int, default=100000
             SQLite cache size in kilobytes.
+        compress : bool | None, default=None
+            Whether new values are compressed; None keeps what the table says.
+        vault : _Vault | None, default=None
+            The opening to be a table of, in place of the one that `path` leads to.
         """
         ...
 
+    def compresses(self) -> bool: ...
     def enable_cache(
         self,
         cap_bytes: int = 67108864,
         flush_threshold: int = 16777216,
         _flush_interval: float | None = None,
+        deletions: bool = False,
+        together: bool = False,
     ) -> None:
         """
         Enable write-back cache for batching writes.
@@ -64,13 +108,18 @@ class _KVault:
             Maximum cache capacity in bytes.
         flush_threshold : int, default=16777216
             Flush cache when this size is reached.
+        deletions : bool, default=False
+            Whether deletions wait as well.
+        together : bool, default=False
+            Flush in one commit with the other tables that have this set.
         """
         ...
 
-    def finish_close(self) -> None:
+    def finish_close(self, discard: bool = False) -> None:
         """Fence new mutations and flush; failure leaves the handle open."""
         ...
 
+    def waiting_keys(self) -> list[bytes]: ...
     def cache_stats(self) -> tuple[int, int, int]:
         """Return pending entries, in-flight entries, and total buffered bytes."""
         ...
@@ -215,6 +264,16 @@ class _KVault:
         limit: int | None = None,
         after: bytes | None = None,
     ) -> list[tuple[bytes, Any]]: ...
+    def scan_readable(
+        self,
+        on_unreadable: Callable[[bytes, Exception], None],
+        prefix: bytes | None = None,
+        limit: int | None = None,
+        after: bytes | None = None,
+    ) -> tuple[list[tuple[bytes, Any]], bytes | None]:
+        """The rows that can be read, and the key to go on after, if any may follow."""
+        ...
+
     def checkpoint_wal(self) -> int: ...
     def set_cache_locked(self, locked: bool) -> None: ...
     def enable_auto_pack(self, use_pickle: bool = True) -> None: ...
@@ -515,7 +574,10 @@ from ._kvault_csbtree import CSBTree
 from ._kvault_skiplist import SkipList
 
 class _ColumnVault:
-    def __init__(self, path: str, read_only: bool = False) -> None: ...
+    def __init__(self, path: str, read_only: bool = False, vault: _Vault | None = None) -> None: ...
+    def in_batch(self) -> bool: ...
+    def batch(self, who: str) -> _Batch: ...
+    def when_undone(self, action: Callable[[], None]) -> None: ...
     def create(self, name: str, dtype: str, elem_size: int, block_bytes: int) -> int: ...
     def info(self, name: str) -> tuple[int, str, int, int, int]: ...
     def length(self, id: int) -> int: ...
@@ -545,7 +607,11 @@ class _VectorKVault:
         metric: str = "cosine",
         vector_type: str = "f32",
         read_only: bool = False,
+        compress: bool | None = None,
+        vault: _Vault | None = None,
     ) -> None: ...
+    def close(self) -> None: ...
+    def compresses(self) -> bool: ...
     def insert(self, vector: Any, value: Any, metadata: dict | None = None) -> int: ...
     def search(
         self, query_vector: Any, k: int = 10, metric: str | None = None

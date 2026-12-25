@@ -1,11 +1,16 @@
 //! CRUD operations for TextVault
 
+use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyString};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, OptionalExtension};
+
+use super::words::Words;
+use crate::common::opening::Writing;
+use crate::common::VaultError;
 use crate::kv::autopacker::ValueKey;
 use crate::textvault::core::TextVault;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 impl TextVault {
     /// Insert a document with text content and value
@@ -19,71 +24,10 @@ impl TextVault {
         value: &Bound<'_, PyAny>,
         _metadata: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<i64> {
-        // Parse text inputs based on column configuration
-        let text_values = self.parse_text_input(texts)?;
-
-        // Convert value to bytes using auto-packing (EXACTLY SAME AS KVault/VectorKVault)
-        let value_bytes = {
-            let auto_pack_guard = self.auto_packer.lock();
-            if let Some(ref packer) = *auto_pack_guard {
-                // Auto-pack mode: serialize automatically
-                let (serialized_bytes, encoding) = packer.serialize(py, value)?;
-                drop(auto_pack_guard);
-
-                // Add header if encoding is not Raw
-                self.encode_value(&serialized_bytes, encoding)
-            } else {
-                // Legacy mode: must be bytes
-                drop(auto_pack_guard);
-                self.extract_bytes(value)?
-            }
-        };
-
-        py.allow_threads(|| {
-            let conn = self.conn.lock();
-
-            // Insert value into blob table
-            let value_id: i64 = conn
-                .query_row(
-                    &format!("INSERT INTO {}_values (value) VALUES (?) RETURNING id", &self.table),
-                    params![value_bytes],
-                    |row| row.get(0),
-                )
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to insert value: {}", e)))?;
-
-            // Build INSERT statement for FTS5 table
-            let col_names: Vec<&str> = self.columns.iter().map(|s| s.as_str()).collect();
-            let placeholders: Vec<&str> = col_names.iter().map(|_| "?").collect();
-
-            let sql = format!(
-                "INSERT INTO {} ({}, value_ref) VALUES ({}, ?)",
-                &self.table,
-                col_names.join(", "),
-                placeholders.join(", ")
-            );
-
-            // Build parameters: text values + value_ref
-            let mut stmt = conn.prepare(&sql).map_err(|e| {
-                PyRuntimeError::new_err(format!("Failed to prepare insert statement: {}", e))
-            })?;
-
-            // Execute with text values and value_ref
-            let mut param_values: Vec<rusqlite::types::Value> = text_values
-                .iter()
-                .map(|s| rusqlite::types::Value::Text(s.clone()))
-                .collect();
-            param_values.push(rusqlite::types::Value::Integer(value_id));
-
-            stmt.execute(rusqlite::params_from_iter(param_values))
-                .map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to insert into FTS5 table: {}", e))
-                })?;
-
-            // Get the rowid of the inserted document
-            let doc_id: i64 = conn.last_insert_rowid();
-
-            Ok(doc_id)
-        })
+        self.ensure_writable()?;
+        let row = (self.parse_text_input(texts)?, self.values.pack(py, value)?);
+        let ids = py.allow_threads(|| self.write(|writing| self.add_rows(writing, vec![row])))?;
+        Ok(ids[0])
     }
 
     /// Insert many `(texts, value)` documents in one transaction
@@ -91,79 +35,59 @@ impl TextVault {
     /// Every input is parsed and packed before the database lock is taken; a
     /// failure anywhere inserts nothing. Returns the rowids in input order.
     pub fn insert_many(&self, py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+        self.ensure_writable()?;
         let mut rows: Vec<(Vec<String>, Vec<u8>)> = Vec::new();
         for item in items.try_iter()? {
             let item = item?;
             let (texts, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item
                 .extract()
                 .map_err(|_| PyValueError::new_err("insert_many expects (texts, value) pairs"))?;
-            rows.push((self.parse_text_input(&texts)?, self.pack_value(py, &value)?));
+            rows.push((self.parse_text_input(&texts)?, self.values.pack(py, &value)?));
         }
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-
-        py.allow_threads(|| {
-            let mut conn = self.conn.lock();
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to begin insert: {}", e)))?;
-            let placeholders = vec!["?"; self.columns.len()].join(", ");
-            let doc_sql = format!(
-                "INSERT INTO {} ({}, value_ref) VALUES ({}, ?)",
-                &self.table,
-                self.columns.join(", "),
-                placeholders
-            );
-            let value_sql =
-                format!("INSERT INTO {}_values (value) VALUES (?) RETURNING id", &self.table);
-            let mut ids = Vec::with_capacity(rows.len());
-            {
-                let mut value_stmt = tx.prepare(&value_sql).map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to prepare value insert: {}", e))
-                })?;
-                let mut doc_stmt = tx.prepare(&doc_sql).map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to prepare insert statement: {}", e))
-                })?;
-                for (text_values, value_bytes) in rows {
-                    let value_id: i64 = value_stmt
-                        .query_row(params![value_bytes], |row| row.get(0))
-                        .map_err(|e| {
-                            PyRuntimeError::new_err(format!("Failed to insert value: {}", e))
-                        })?;
-                    let mut param_values: Vec<rusqlite::types::Value> = text_values
-                        .into_iter()
-                        .map(rusqlite::types::Value::Text)
-                        .collect();
-                    param_values.push(rusqlite::types::Value::Integer(value_id));
-                    doc_stmt
-                        .execute(rusqlite::params_from_iter(param_values))
-                        .map_err(|e| {
-                            PyRuntimeError::new_err(format!(
-                                "Failed to insert into FTS5 table: {}",
-                                e
-                            ))
-                        })?;
-                    ids.push(tx.last_insert_rowid());
-                }
-            }
-            tx.commit()
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to commit insert: {}", e)))?;
-            Ok(ids)
-        })
+        Ok(py.allow_threads(|| self.write(|writing| self.add_rows(writing, rows)))?)
     }
 
-    /// Pack one value with the active auto-packer, or require bytes without one
-    fn pack_value(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-        let auto_pack_guard = self.auto_packer.lock();
-        if let Some(ref packer) = *auto_pack_guard {
-            let (serialized_bytes, encoding) = packer.serialize(py, value)?;
-            drop(auto_pack_guard);
-            Ok(self.encode_value(&serialized_bytes, encoding))
-        } else {
-            drop(auto_pack_guard);
-            self.extract_bytes(value)
+    fn add_rows(
+        &self,
+        conn: &Writing<'_>,
+        rows: Vec<(Vec<String>, Vec<u8>)>,
+    ) -> Result<Vec<i64>, VaultError> {
+        let mut value_stmt = conn.prepare_cached(&format!(
+            "INSERT INTO {}_values (value) VALUES (?) RETURNING id",
+            self.table
+        ))?;
+        let mut doc_stmt = conn.prepare_cached(&format!(
+            "INSERT INTO {} ({}, value_ref) VALUES ({}, ?)",
+            self.table,
+            self.columns.join(", "),
+            vec!["?"; self.columns.len()].join(", ")
+        ))?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for (texts, value) in rows {
+            let value_id: i64 = value_stmt.query_row(params![value], |row| row.get(0))?;
+            let mut row: Vec<Value> = texts.into_iter().map(Value::Text).collect();
+            row.push(Value::Integer(value_id));
+            doc_stmt.execute(params_from_iter(row))?;
+            ids.push(conn.last_insert_rowid());
         }
+        Ok(ids)
+    }
+
+    /// The stored form of one text.
+    fn text(&self, text: &Bound<'_, PyAny>) -> PyResult<String> {
+        let text: String = match text.extract() {
+            Ok(text) => text,
+            // Half a surrogate pair has no UTF-8 form.
+            Err(_) if self.words == Words::Cjk && text.is_instance_of::<PyString>() => text
+                .call_method1("encode", ("utf-8", "replace"))?
+                .call_method1("decode", ("utf-8",))?
+                .extract()?,
+            Err(error) => return Err(error),
+        };
+        Ok(self.words.split(&text).into_owned())
     }
 
     /// Parse text input based on column configuration
@@ -173,12 +97,12 @@ impl TextVault {
     fn parse_text_input(&self, texts: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
         if self.columns.len() == 1 {
             // Single column: accept string directly or dict with one key
-            if let Ok(text) = texts.extract::<String>() {
-                return Ok(vec![text]);
+            if texts.is_instance_of::<PyString>() {
+                return Ok(vec![self.text(texts)?]);
             }
             if let Ok(dict) = texts.downcast::<PyDict>() {
                 if let Some(value) = dict.get_item(&self.columns[0])? {
-                    return Ok(vec![value.extract::<String>()?]);
+                    return Ok(vec![self.text(&value)?]);
                 }
             }
             return Err(PyValueError::new_err(format!(
@@ -197,70 +121,58 @@ impl TextVault {
 
         let mut values = Vec::with_capacity(self.columns.len());
         for col in &self.columns {
-            let value = dict
-                .get_item(col)?
-                .ok_or_else(|| PyValueError::new_err(format!("Missing column '{}' in input", col)))?
-                .extract::<String>()?;
-            values.push(value);
+            let value = dict.get_item(col)?.ok_or_else(|| {
+                PyValueError::new_err(format!("Missing column '{}' in input", col))
+            })?;
+            values.push(self.text(&value)?);
         }
 
         Ok(values)
     }
 
+    /// The texts of a row: a string for a single column, else a dict
+    pub(crate) fn texts_to_python(&self, py: Python<'_>, texts: Vec<String>) -> PyResult<PyObject> {
+        let mut texts = texts.into_iter().map(|text| self.words.join(text));
+        if self.columns.len() == 1 {
+            let text = texts.next().unwrap_or_default();
+            return Ok(PyString::new(py, &text).into_any().unbind());
+        }
+        let dict = PyDict::new(py);
+        for (col, text) in self.columns.iter().zip(texts) {
+            dict.set_item(col, text)?;
+        }
+        Ok(dict.into_any().unbind())
+    }
+
     /// Get document text and value by ID
     pub fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(PyObject, PyObject)> {
-        let result = py.allow_threads(|| -> PyResult<_> {
-            let conn = self.conn.lock();
-
-            // Build SELECT for all text columns
-            let col_names = self.columns.join(", ");
-            let sql = format!(
-                "SELECT {}, b.value
-             FROM {} t
-             JOIN {}_values b ON t.value_ref = b.id
-             WHERE t.rowid = ?",
-                col_names, &self.table, &self.table
-            );
-
-            let result: Option<(Vec<String>, Vec<u8>)> = conn
-                .query_row(&sql, params![id], |row| {
-                    let mut texts = Vec::with_capacity(self.columns.len());
-                    for i in 0..self.columns.len() {
-                        texts.push(row.get::<_, String>(i)?);
-                    }
-                    let value: Vec<u8> = row.get(self.columns.len())?;
-                    Ok((texts, value))
-                })
-                .optional()
-                .map_err(|e| PyRuntimeError::new_err(format!("Query failed: {}", e)))?;
-
-            Ok(result)
+        let found = py.allow_threads(|| {
+            self.read(|conn| {
+                let sql = format!(
+                    "SELECT {}, b.value
+                     FROM {} t
+                     JOIN {}_values b ON t.value_ref = b.id
+                     WHERE t.rowid = ?",
+                    self.columns.join(", "),
+                    self.table,
+                    self.table
+                );
+                let width = self.columns.len();
+                Ok(conn
+                    .prepare_cached(&sql)?
+                    .query_row(params![id], |row| {
+                        let texts = (0..width)
+                            .map(|i| row.get(i))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok((texts, row.get::<_, Vec<u8>>(width)?))
+                    })
+                    .optional()?)
+            })
         })?;
-        match result {
-            Some((texts, value_bytes)) => {
-                // Return texts as dict if multiple columns, string if single column
-                let texts_py = if self.columns.len() == 1 {
-                    texts[0]
-                        .clone()
-                        .into_pyobject(py)
-                        .unwrap()
-                        .into_any()
-                        .unbind()
-                } else {
-                    let dict = PyDict::new(py);
-                    for (col, text) in self.columns.iter().zip(texts.iter()) {
-                        dict.set_item(col, text)?;
-                    }
-                    dict.into_any().unbind()
-                };
-
-                // Auto-decode value (EXACTLY SAME AS KVault/VectorKVault)
-                let value_py = self.decode_and_deserialize(py, ValueKey::Id(id), &value_bytes)?;
-
-                Ok((texts_py, value_py))
-            }
-            None => Err(PyRuntimeError::new_err(format!("ID {} not found", id))),
-        }
+        let (texts, value) =
+            found.ok_or_else(|| PyRuntimeError::new_err(format!("ID {} not found", id)))?;
+        let texts = self.texts_to_python(py, texts)?;
+        Ok((texts, self.values.unpack(py, ValueKey::Id(id), &value)?))
     }
 
     /// Get value by exact key match (single column only)
@@ -273,63 +185,49 @@ impl TextVault {
             ));
         }
 
-        let result = py.allow_threads(|| -> PyResult<_> {
-            let conn = self.conn.lock();
-
-            // Use exact phrase matching with escaped quotes
-            let escaped_key = key.replace('"', "\"\"");
-            let sql = format!(
-                "SELECT b.value
-             FROM {} t
-             JOIN {}_values b ON t.value_ref = b.id
-             WHERE t.{} MATCH '\"{}\"'
-             LIMIT 1",
-                &self.table, &self.table, &self.columns[0], escaped_key
-            );
-
-            let result: Option<Vec<u8>> = conn
-                .query_row(&sql, [], |row| row.get(0))
-                .optional()
-                .map_err(|e| PyRuntimeError::new_err(format!("Query failed: {}", e)))?;
-
-            Ok(result)
+        let found: Option<Vec<u8>> = py.allow_threads(|| {
+            self.read(|conn| {
+                let sql = format!(
+                    "SELECT b.value
+                     FROM {} t
+                     JOIN {}_values b ON t.value_ref = b.id
+                     WHERE t.{} MATCH ?1
+                     LIMIT 1",
+                    self.table, self.table, self.columns[0]
+                );
+                let phrase = format!("\"{}\"", self.words.split(key).replace('"', "\"\""));
+                Ok(conn
+                    .query_row(&sql, [phrase], |row| row.get(0))
+                    .optional()?)
+            })
         })?;
-        match result {
-            Some(value_bytes) => self.decode_and_deserialize(py, ValueKey::Text(key), &value_bytes),
-            None => Err(pyo3::exceptions::PyKeyError::new_err(format!("Key not found: {}", key))),
+        match found {
+            Some(value) => self.values.unpack(py, ValueKey::Text(key), &value),
+            None => Err(PyKeyError::new_err(format!("Key not found: {}", key))),
         }
+    }
+
+    fn value_ref(&self, conn: &Writing<'_>, id: i64) -> Result<Option<i64>, VaultError> {
+        let sql = format!("SELECT value_ref FROM {} WHERE rowid = ?", self.table);
+        Ok(conn
+            .prepare_cached(&sql)?
+            .query_row([id], |row| row.get(0))
+            .optional()?)
     }
 
     /// Delete document by ID
     pub fn delete(&self, id: i64) -> PyResult<()> {
-        let conn = self.conn.lock();
-
-        // Get value_ref before deleting
-        let value_ref: Option<i64> = conn
-            .query_row(
-                &format!("SELECT value_ref FROM {} WHERE rowid = ?", &self.table),
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get value_ref: {}", e)))?;
-
-        if let Some(value_id) = value_ref {
-            // Delete from FTS5 table
-            conn.execute(&format!("DELETE FROM {} WHERE rowid = ?", &self.table), params![id])
-                .map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to delete document: {}", e))
-                })?;
-
-            // Delete from values table
-            conn.execute(
-                &format!("DELETE FROM {}_values WHERE id = ?", &self.table),
-                params![value_id],
-            )
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to delete value: {}", e)))?;
-        }
-
-        Ok(())
+        self.ensure_writable()?;
+        Ok(self.write(|conn| {
+            let Some(value_id) = self.value_ref(conn, id)? else {
+                return Ok(());
+            };
+            conn.prepare_cached(&format!("DELETE FROM {} WHERE rowid = ?", self.table))?
+                .execute([id])?;
+            conn.prepare_cached(&format!("DELETE FROM {}_values WHERE id = ?", self.table))?
+                .execute([value_id])?;
+            Ok(())
+        })?)
     }
 
     /// Update document text or value by ID
@@ -343,123 +241,55 @@ impl TextVault {
         if texts.is_none() && value.is_none() {
             return Err(PyValueError::new_err("Must provide either texts or value to update"));
         }
+        self.ensure_writable()?;
+        let texts = texts.map(|t| self.parse_text_input(t)).transpose()?;
+        let value = value.map(|v| self.values.pack(py, v)).transpose()?;
 
-        let text_values = texts.map(|t| self.parse_text_input(t)).transpose()?;
-        let packed_value = if let Some(val) = value {
-            // Convert value to bytes using auto-packing
-            let value_bytes = {
-                let auto_pack_guard = self.auto_packer.lock();
-                if let Some(ref packer) = *auto_pack_guard {
-                    let (serialized_bytes, encoding) = packer.serialize(py, val)?;
-                    drop(auto_pack_guard);
-                    self.encode_value(&serialized_bytes, encoding)
-                } else {
-                    drop(auto_pack_guard);
-                    self.extract_bytes(val)?
+        Ok(py.allow_threads(|| {
+            self.write(|conn| {
+                if let Some(texts) = texts {
+                    let columns: Vec<String> = self
+                        .columns
+                        .iter()
+                        .map(|col| format!("{} = ?", col))
+                        .collect();
+                    let sql =
+                        format!("UPDATE {} SET {} WHERE rowid = ?", self.table, columns.join(", "));
+                    let mut row: Vec<Value> = texts.into_iter().map(Value::Text).collect();
+                    row.push(Value::Integer(id));
+                    conn.prepare_cached(&sql)?.execute(params_from_iter(row))?;
                 }
-            };
-
-            Some(value_bytes)
-        } else {
-            None
-        };
-
-        py.allow_threads(|| {
-            let conn = self.conn.lock();
-
-            // Update texts if provided
-            if let Some(text_values) = text_values {
-                // Build UPDATE statement
-                let set_clauses: Vec<String> = self
-                    .columns
-                    .iter()
-                    .map(|col| format!("{} = ?", col))
-                    .collect();
-
-                let sql = format!(
-                    "UPDATE {} SET {} WHERE rowid = ?",
-                    &self.table,
-                    set_clauses.join(", ")
-                );
-
-                let mut param_values: Vec<rusqlite::types::Value> = text_values
-                    .iter()
-                    .map(|s| rusqlite::types::Value::Text(s.clone()))
-                    .collect();
-                param_values.push(rusqlite::types::Value::Integer(id));
-
-                conn.execute(&sql, rusqlite::params_from_iter(param_values))
-                    .map_err(|e| {
-                        PyRuntimeError::new_err(format!("Failed to update document: {}", e))
-                    })?;
-            }
-
-            // Update value if provided
-            if let Some(value_bytes) = packed_value {
-                // Get value_ref
-                let value_ref: i64 = conn
-                    .query_row(
-                        &format!("SELECT value_ref FROM {} WHERE rowid = ?", &self.table),
-                        params![id],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| PyRuntimeError::new_err(format!("ID {} not found: {}", id, e)))?;
-
-                conn.execute(
-                    &format!("UPDATE {}_values SET value = ? WHERE id = ?", &self.table),
-                    params![value_bytes, value_ref],
-                )
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to update value: {}", e)))?;
-            }
-
-            Ok(())
-        })
+                if let Some(value) = value {
+                    let value_id = self
+                        .value_ref(conn, id)?
+                        .ok_or_else(|| VaultError::NotFound(format!("ID {id} not found")))?;
+                    let sql = format!("UPDATE {}_values SET value = ? WHERE id = ?", self.table);
+                    conn.prepare_cached(&sql)?
+                        .execute(params![value, value_id])?;
+                }
+                Ok(())
+            })
+        })?)
     }
 
     /// Clear all documents from the vault
     pub fn clear(&self) -> PyResult<()> {
-        let conn = self.conn.lock();
-
-        // Delete from FTS5 table
-        conn.execute(&format!("DELETE FROM {}", &self.table), [])
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to clear FTS5 table: {}", e)))?;
-
-        // Delete from values table
-        conn.execute(&format!("DELETE FROM {}_values", &self.table), [])
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to clear values table: {}", e)))?;
-
-        Ok(())
+        self.ensure_writable()?;
+        Ok(self.write(|conn| {
+            conn.execute(&format!("DELETE FROM {}", self.table), [])?;
+            conn.execute(&format!("DELETE FROM {}_values", self.table), [])?;
+            Ok(())
+        })?)
     }
 
     /// Get rowids (for iteration) with optional limit and offset
-    pub fn keys(&self, limit: Option<i64>, offset: Option<i64>) -> PyResult<Vec<i64>> {
-        let conn = self.conn.lock();
-
-        let sql = match (limit, offset) {
-            (Some(lim), Some(off)) => {
-                format!("SELECT rowid FROM {} LIMIT {} OFFSET {}", &self.table, lim, off)
-            }
-            (Some(lim), None) => {
-                format!("SELECT rowid FROM {} LIMIT {}", &self.table, lim)
-            }
-            (None, Some(off)) => {
-                format!("SELECT rowid FROM {} LIMIT -1 OFFSET {}", &self.table, off)
-            }
-            (None, None) => {
-                format!("SELECT rowid FROM {}", &self.table)
-            }
-        };
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to prepare query: {}", e)))?;
-
-        let ids: Vec<i64> = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|e| PyRuntimeError::new_err(format!("Query failed: {}", e)))?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        Ok(ids)
+    pub fn keys(&self, limit: Option<i64>, offset: Option<i64>) -> Result<Vec<i64>, VaultError> {
+        self.read(|conn| {
+            let sql = format!("SELECT rowid FROM {} LIMIT ? OFFSET ?", self.table);
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let ids =
+                stmt.query_map([limit.unwrap_or(-1), offset.unwrap_or(0)], |row| row.get(0))?;
+            Ok(ids.collect::<Result<_, _>>()?)
+        })
     }
 }

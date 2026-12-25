@@ -1,6 +1,6 @@
 //! Bounded block allocation and incremental BLOB access.
 
-use rusqlite::{params, Connection, DatabaseName, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, DatabaseName, OptionalExtension};
 
 use super::core::{Meta, MAX_BLOCK_BYTES};
 use super::{ColError, ColResult};
@@ -64,7 +64,7 @@ pub(crate) fn tail(conn: &Connection, col_id: i64) -> ColResult<Option<Block>> {
 }
 
 pub(crate) fn allocate(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     meta: &Meta,
     number: i64,
     first_row: usize,
@@ -105,7 +105,7 @@ pub(crate) fn allocate(
     Ok(Block { id, number, first_row, rows: 0, used: 0, capacity, row_capacity })
 }
 
-pub(crate) fn publish(tx: &Transaction<'_>, block: &Block) -> ColResult<()> {
+pub(crate) fn publish(tx: &Connection, block: &Block) -> ColResult<()> {
     tx.prepare_cached(
         "UPDATE kvault_col_blocks SET row_count = ?2, used_bytes = ?3 WHERE block_id = ?1",
     )?
@@ -135,7 +135,7 @@ pub(crate) fn read_blob(
 }
 
 pub(crate) fn write_blob(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     block_id: i64,
     column: &str,
     offset: usize,

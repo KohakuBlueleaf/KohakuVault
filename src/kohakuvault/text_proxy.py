@@ -11,6 +11,7 @@ Features:
 - Auto-packing for arbitrary Python values
 """
 
+import os
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from ._kvault import _TextVault
@@ -29,6 +30,13 @@ class TextVault:
         path: Database file path
         table: Table name (default: "text_vault")
         columns: List of indexed text columns (default: ["content"])
+        read_only: Open an existing table without ever writing to it
+        words: How text is broken into words. "cjk" makes each Chinese, Japanese and
+            Korean character a word, so that any part of a sentence is found; "plain"
+            keeps a run of them as one word. None takes what the table says: a new
+            table is "cjk", one made before 1.4 is "plain". For a table without a mark
+            of its own, "cjk" says that its text was written that way.
+        compress: Whether new values are stored compressed (default: what the table says)
 
     Examples:
         >>> from kohakuvault import TextVault
@@ -64,16 +72,50 @@ class TextVault:
         path: str,
         table: str = "text_vault",
         columns: Optional[List[str]] = None,
+        *,
+        read_only: bool = False,
+        words: Optional[str] = None,
+        compress: Optional[bool] = None,
+        _vault=None,
     ):
-        self._vault = _TextVault(path, table, columns)
+        native = None if _vault is None else _vault._native
+        self._vault = _TextVault(
+            os.fspath(path), table, columns, read_only, words, compress, native
+        )
         self.path = path
         self.table = table
         self._columns = columns or ["content"]
+        self._closed = False
 
     @property
     def columns(self) -> List[str]:
         """Get the list of indexed text columns."""
         return self._vault.columns()
+
+    @property
+    def words(self) -> str:
+        """How the text of this table is broken into words: "cjk" or "plain"."""
+        return self._vault.words()
+
+    @property
+    def compress(self) -> bool:
+        """Whether new values are stored compressed."""
+        return self._vault.compresses()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        """Let go of the file; every write is committed before it returns."""
+        self._closed = True
+        self._vault.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
 
     def insert(
         self,
@@ -320,7 +362,7 @@ class TextVault:
         """Get TextVault info.
 
         Returns:
-            Dict with table info (table, columns, count)
+            Dict with table info (table, columns, words, count)
         """
         try:
             return self._vault.info()

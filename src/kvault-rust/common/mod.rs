@@ -6,10 +6,12 @@
 //! This module provides:
 //! - Unified error types
 //! - SQLite connection helpers (WAL, pragmas, checkpointing)
+//! - One shared opening per file
 //! - BLOB API helpers
 //! - Metadata table management
 
 pub mod meta;
+pub(crate) mod opening;
 pub mod read_pool;
 
 use std::fs;
@@ -56,12 +58,59 @@ pub enum VaultError {
 
     #[error("Codec error: {0}")]
     Codec(String),
+
+    /// Another thread or task of this process has the file; `holder` names it.
+    #[error("{message}")]
+    Busy { message: String, holder: String },
+
+    /// Somebody this process knows nothing about has the file.
+    #[error("{0}")]
+    BusyElsewhere(String),
+
+    #[error("{0}")]
+    BatchFailed(String),
+
+    /// The file was opened before this process was forked.
+    #[error("{0}")]
+    OtherProcess(String),
+}
+
+/// Whether another connection has the file locked.
+pub(crate) fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
 
 #[cfg(feature = "python")]
 impl From<VaultError> for PyErr {
     fn from(e: VaultError) -> Self {
-        pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
+        let message = match &e {
+            VaultError::Sqlite(error) if is_busy(error) => format!(
+                "{e}: another program, or another opening of the file in this one, has it locked"
+            ),
+            _ => e.to_string(),
+        };
+        let (name, holder) = match e {
+            VaultError::Busy { holder, .. } => ("DatabaseBusy", Some(holder)),
+            VaultError::BusyElsewhere(_) => ("DatabaseBusy", None),
+            VaultError::BatchFailed(_) => ("BatchFailed", None),
+            _ => return pyo3::exceptions::PyRuntimeError::new_err(message),
+        };
+        Python::with_gil(|py| {
+            let class = py
+                .import("kohakuvault.errors")
+                .and_then(|errors| errors.getattr(name));
+            let made = class.and_then(|class| match holder {
+                Some(holder) => class.call1((message, holder)),
+                None => class.call1((message,)),
+            });
+            match made {
+                Ok(error) => PyErr::from_value(error),
+                Err(error) => error,
+            }
+        })
     }
 }
 

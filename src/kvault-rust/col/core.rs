@@ -1,14 +1,14 @@
 //! Column catalog, connection ownership, and transactional publication.
 
-use parking_lot::{Mutex, RwLock};
-use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
-};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension};
+
 use super::{ColError, ColResult};
-use crate::common::read_pool::ReadPool;
+use crate::common::meta::MetaTable;
+use crate::common::opening::{Opening, Steps, Wish, Writing, PATIENCE};
 
 pub(crate) const FORMAT_VERSION: i64 = 1;
 pub(crate) const MAX_BLOCK_BYTES: usize = 512 << 20;
@@ -69,86 +69,7 @@ pub(crate) fn new_length(length: usize, count: usize) -> ColResult<usize> {
         .ok_or_else(|| ColError::Invalid("column length overflow".into()))
 }
 
-pub(crate) struct Core {
-    primary: Mutex<Option<Connection>>,
-    readers: Option<ReadPool>,
-    lifecycle: RwLock<()>,
-    closed: AtomicBool,
-    read_only: bool,
-}
-
-impl Core {
-    pub(crate) fn open(path: &str, read_only: bool) -> ColResult<Self> {
-        if path.is_empty() || path.starts_with("file:") {
-            return Err(ColError::Invalid(
-                "use a filesystem path or :memory:, not a SQLite URI".into(),
-            ));
-        }
-        if read_only && path == ":memory:" {
-            return Err(ColError::Invalid(
-                "an in-memory database cannot be opened read-only".into(),
-            ));
-        }
-
-        let flags = if read_only {
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-        } else {
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
-        };
-        let mut conn = Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "cache_size", -8192)?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-
-        if !read_only {
-            if path != ":memory:" {
-                let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-                if !mode.eq_ignore_ascii_case("wal") {
-                    conn.pragma_update(None, "journal_mode", "WAL")?;
-                }
-            }
-            conn.pragma_update(None, "synchronous", "NORMAL")?;
-            let initialized: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'kvault_col_format')",
-                [],
-                |row| row.get(0),
-            )?;
-            if !initialized {
-                Self::initialize(&mut conn)?;
-            }
-        }
-
-        let version: i64 =
-            conn.query_row("SELECT version FROM kvault_col_format WHERE singleton = 1", [], |r| {
-                r.get(0)
-            })?;
-        if version != FORMAT_VERSION {
-            return Err(ColError::Invalid(format!("unsupported column format version {version}")));
-        }
-
-        // Resolve the path once so later chdir calls cannot redirect readers.
-        let readers = if path == ":memory:" {
-            None
-        } else {
-            let path = std::fs::canonicalize(path)
-                .map_err(|error| ColError::Invalid(error.to_string()))?;
-            Some(ReadPool::new(path.to_string_lossy().into_owned(), 8192))
-        };
-
-        Ok(Self {
-            primary: Mutex::new(Some(conn)),
-            readers,
-            lifecycle: RwLock::new(()),
-            closed: AtomicBool::new(false),
-            read_only,
-        })
-    }
-
-    fn initialize(conn: &mut Connection) -> ColResult<()> {
-        // Serialize first-time setup without a deferred read-to-write upgrade.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS kvault_col_format (
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS kvault_col_format (
                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                 version INTEGER NOT NULL
             );
@@ -178,52 +99,73 @@ impl Core {
                 block_id INTEGER PRIMARY KEY REFERENCES kvault_col_blocks(block_id) ON DELETE CASCADE,
                 payload BLOB NOT NULL,
                 offsets BLOB
-            );"
-        )?;
-        tx.commit()?;
-        Ok(())
+            );";
+
+pub(crate) struct Core {
+    slot: Mutex<Option<Arc<Opening>>>,
+    patience: Duration,
+}
+
+impl Core {
+    pub(crate) fn open(path: &str, read_only: bool) -> ColResult<Self> {
+        if path.is_empty() || path.starts_with("file:") {
+            return Err(ColError::Invalid(
+                "use a filesystem path or :memory:, not a SQLite URI".into(),
+            ));
+        }
+        if read_only && path == ":memory:" {
+            return Err(ColError::Invalid(
+                "an in-memory database cannot be opened read-only".into(),
+            ));
+        }
+        Self::of(Opening::join(path, Wish::plain(read_only))?, PATIENCE)
+    }
+
+    /// The columns of an opening.
+    pub(crate) fn of(opening: Arc<Opening>, patience: Duration) -> ColResult<Self> {
+        let exist = opening
+            .peek(patience, |conn| Ok(MetaTable::has_tables(conn, &["kvault_col_format"])?))?;
+        if !exist && !opening.is_read_only() {
+            opening.write(patience, Steps::Several, |writing| -> ColResult<()> {
+                Ok(writing.make(SCHEMA.to_string())?)
+            })?;
+        }
+        let version: i64 = opening.peek(patience, |conn| {
+            let sql = "SELECT version FROM kvault_col_format WHERE singleton = 1";
+            Ok(conn.query_row(sql, [], |row| row.get(0))?)
+        })?;
+        if version != FORMAT_VERSION {
+            return Err(ColError::Invalid(format!("unsupported column format version {version}")));
+        }
+        Ok(Self { slot: Mutex::new(Some(opening)), patience })
+    }
+
+    pub(crate) fn opening(&self) -> ColResult<Arc<Opening>> {
+        self.slot.lock().clone().ok_or(ColError::Closed)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn patience(&self) -> Duration {
+        self.patience
     }
 
     pub(crate) fn read<T>(
         &self,
         operation: impl FnOnce(&Connection) -> ColResult<T>,
     ) -> ColResult<T> {
-        let _lifecycle = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) {
-            return Err(ColError::Closed);
-        }
-
-        if let Some(readers) = &self.readers {
-            return readers.read(operation);
-        }
-
-        let primary = self.primary.lock();
-        let conn = primary.as_ref().ok_or(ColError::Closed)?;
-        let tx = conn.unchecked_transaction()?;
-        let result = operation(&tx);
-        tx.rollback()?;
-        result
+        self.opening()?.read(self.patience, true, operation)
     }
 
     pub(crate) fn write<T>(
         &self,
-        operation: impl FnOnce(&Transaction<'_>) -> ColResult<T>,
+        operation: impl FnOnce(&Writing<'_>) -> ColResult<T>,
     ) -> ColResult<T> {
-        let _lifecycle = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) {
-            return Err(ColError::Closed);
-        }
-        if self.read_only {
+        let opening = self.opening()?;
+        if opening.is_read_only() {
             return Err(ColError::ReadOnly);
         }
-
-        // Acquire the write reservation before reading append positions.
-        let mut primary = self.primary.lock();
-        let conn = primary.as_mut().ok_or(ColError::Closed)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let value = operation(&tx)?;
-        tx.commit()?;
-        Ok(value)
+        // The write reservation is taken before append positions are read.
+        opening.write(self.patience, Steps::Several, operation)
     }
 
     pub(crate) fn create(
@@ -276,28 +218,20 @@ impl Core {
     }
 
     pub(crate) fn checkpoint(&self) -> ColResult<(i64, i64, i64)> {
-        let _lifecycle = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) {
-            return Err(ColError::Closed);
-        }
-        if self.read_only {
+        let opening = self.opening()?;
+        if opening.is_read_only() {
             return Err(ColError::ReadOnly);
         }
-
-        let primary = self.primary.lock();
-        let conn = primary.as_ref().ok_or(ColError::Closed)?;
-        Ok(conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        Ok(opening.outside_batches(self.patience, |conn| {
+            Ok(conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?)
         })?)
     }
 
+    /// Let go of the file, which closes with its last table.
     pub(crate) fn close(&self) {
-        // Wait for active operations before dropping connections (also on Windows).
-        let _lifecycle = self.lifecycle.write();
-        self.closed.store(true, Ordering::Release);
-        if let Some(readers) = &self.readers {
-            readers.clear();
-        }
-        self.primary.lock().take();
+        let opening = self.slot.lock().take();
+        drop(opening);
     }
 }

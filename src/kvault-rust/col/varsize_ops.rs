@@ -1,6 +1,6 @@
 //! Variable-width blocks with u64 offsets and coalesced payload reads.
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection};
 
 use super::chunks::{self, Block, BLOCK_FIELDS};
 use super::core::{new_length, range_count, Meta, MAX_BLOCK_BYTES};
@@ -36,7 +36,7 @@ pub(crate) fn decode_offsets(bytes: &[u8], payload_len: usize) -> ColResult<Vec<
 }
 
 pub(crate) fn append(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     meta: &Meta,
     payload: &[u8],
     offsets: &[usize],

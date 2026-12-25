@@ -12,6 +12,18 @@ pub const KV_FEATURES_KEY: &str = "kv_features";
 #[allow(dead_code)] // Used by ColumnVault
 pub const COL_FEATURES_KEY: &str = "col_features";
 
+/// The table itself.
+pub(crate) const META_TABLE: &str = "kohakuvault_meta";
+pub(crate) const META_SQL: &str = "CREATE TABLE IF NOT EXISTS kohakuvault_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );";
+/// Mark of a table whose new values are compressed.
+#[cfg(feature = "python")]
+pub(crate) const COMPRESS_MARK: &str = "compress";
+/// Mark of a text table that says how its text is broken into words.
+pub(crate) const WORDS_MARK: &str = "words";
+
 /// Feature flags for KVault
 pub const KV_FEATURE_HEADERS: &str = "headers_v1";
 #[allow(dead_code)] // Used in Phase 3
@@ -23,12 +35,47 @@ pub struct MetaTable;
 impl MetaTable {
     /// Create metadata table if it doesn't exist
     pub fn ensure_table(conn: &Connection) -> rusqlite::Result<()> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS kohakuvault_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );",
-        )
+        conn.execute_batch(META_SQL)
+    }
+
+    /// Whether all of `names` are tables of the file
+    pub(crate) fn has_tables(conn: &Connection, names: &[&str]) -> rusqlite::Result<bool> {
+        let mut find = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1 COLLATE NOCASE)",
+        )?;
+        for name in names {
+            if !find.query_row([name], |row| row.get(0))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn mark_key(kind: &str, table: &str) -> String {
+        format!("{kind}:{}", table.to_ascii_lowercase())
+    }
+
+    /// What is written down about one table, if anything
+    pub(crate) fn mark(
+        conn: &Connection,
+        kind: &str,
+        table: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        if !Self::has_tables(conn, &[META_TABLE])? {
+            return Ok(None);
+        }
+        Self::get(conn, &Self::mark_key(kind, table))
+    }
+
+    /// The statement that writes something down about one table, or with `None` drops it
+    pub(crate) fn mark_sql(kind: &str, table: &str, value: Option<&str>) -> String {
+        let key = Self::mark_key(kind, table).replace('\'', "''");
+        match value {
+            Some(value) => format!(
+                "INSERT OR REPLACE INTO kohakuvault_meta (key, value) VALUES ('{key}', '{value}');"
+            ),
+            None => format!("DELETE FROM kohakuvault_meta WHERE key = '{key}';"),
+        }
     }
 
     /// Get a metadata value

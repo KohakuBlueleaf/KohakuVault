@@ -30,6 +30,8 @@ class VectorKVault:
         dimensions: Vector dimensions (required)
         metric: Distance metric - "cosine", "l2", "l1", or "hamming" (default: "cosine")
         vector_type: Element type - "f32", "int8", or "bit" (default: "f32")
+        read_only: Open an existing table without ever writing to it
+        compress: Whether new values are stored compressed (default: what the table says)
 
     Examples:
         >>> import numpy as np
@@ -70,9 +72,18 @@ class VectorKVault:
         vector_type: str = "f32",
         *,
         read_only: bool = False,
+        compress: Optional[bool] = None,
+        _vault=None,
     ):
         self._native = _VectorKVault(
-            os.fspath(path), table, dimensions, metric, vector_type, read_only
+            os.fspath(path),
+            table,
+            dimensions,
+            metric,
+            vector_type,
+            read_only,
+            compress,
+            None if _vault is None else _vault._native,
         )
         self.path = path
         self.table = table
@@ -86,9 +97,20 @@ class VectorKVault:
             raise ValueError("VectorKVault is closed")
         return self._native
 
+    @property
+    def closed(self) -> bool:
+        return self._native is None
+
+    @property
+    def compress(self) -> bool:
+        """Whether new values are stored compressed."""
+        return self._vault.compresses()
+
     def close(self) -> None:
         """Release native connections; vector writes commit before returning."""
-        self._native = None
+        native, self._native = self._native, None
+        if native is not None:
+            native.close()
 
     def __enter__(self):
         self._vault

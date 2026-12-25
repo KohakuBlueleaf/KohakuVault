@@ -1,28 +1,80 @@
 //! Short-lived read snapshots on independent SQLite connections.
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{ffi, Connection, OpenFlags};
+use std::path::Path;
 use std::time::Duration;
+
+use super::opening::{file_key, FileKey};
+
+const STATEMENTS_KEPT: usize = 64;
+
+struct State {
+    open: bool,
+    // Each with the number of the settings it was given.
+    idle: Vec<(Connection, u64)>,
+    cache_kb: i64,
+    mmap_size: u64,
+    idle_limit: usize,
+    settings: u64,
+}
 
 /// Retain a small number of idle readers without serializing active reads.
 pub struct ReadPool {
     path: String,
-    idle: Mutex<Option<Vec<Connection>>>,
-    cache_kb: i64,
-    mmap_size: u64,
-    idle_limit: usize,
+    file: Option<FileKey>,
+    state: Mutex<State>,
+}
+
+/// Why a reader could not be had.
+pub(crate) enum NoReader {
+    /// The path no longer leads to the file this pool belongs to.
+    OtherFile,
+    Failed(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for NoReader {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Failed(error)
+    }
 }
 
 impl ReadPool {
     pub fn new(path: String, cache_kb: i64) -> Self {
-        Self { path, idle: Mutex::new(Some(Vec::new())), cache_kb, mmap_size: 0, idle_limit: 8 }
+        let state = State {
+            open: true,
+            idle: Vec::new(),
+            cache_kb,
+            mmap_size: 0,
+            idle_limit: 8,
+            settings: 0,
+        };
+        Self { path, file: None, state: Mutex::new(state) }
     }
 
     pub fn configured(mut self, cache_kb: i64, mmap_size: u64, idle_limit: usize) -> Self {
-        self.cache_kb = cache_kb;
-        self.mmap_size = mmap_size;
-        self.idle_limit = idle_limit;
+        let state = self.state.get_mut();
+        state.cache_kb = cache_kb;
+        state.mmap_size = mmap_size;
+        state.idle_limit = idle_limit;
         self
+    }
+
+    /// Hand out no reader of another file that takes the place of `file` at this path.
+    pub(crate) fn of_file(mut self, file: Option<FileKey>) -> Self {
+        self.file = file;
+        self
+    }
+
+    /// Raise the settings to what is asked for here; nothing gets smaller.
+    pub(crate) fn grow(&self, cache_kb: i64, mmap_size: u64, idle_limit: usize) {
+        let mut state = self.state.lock();
+        if cache_kb > state.cache_kb || mmap_size > state.mmap_size {
+            state.cache_kb = state.cache_kb.max(cache_kb);
+            state.mmap_size = state.mmap_size.max(mmap_size);
+            state.settings += 1;
+        }
+        state.idle_limit = state.idle_limit.max(idle_limit);
     }
 
     pub fn read<T, E>(&self, operation: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E>
@@ -48,68 +100,93 @@ impl ReadPool {
     where
         E: From<rusqlite::Error>,
     {
+        match self.take() {
+            Ok(reader) => self.run(reader, snapshot, operation).0,
+            Err(NoReader::Failed(error)) => Err(error.into()),
+            Err(NoReader::OtherFile) => Err(rusqlite::Error::InvalidQuery.into()),
+        }
+    }
+
+    /// A reader of this file, kept or new.
+    pub(crate) fn take(&self) -> Result<(Connection, u64), NoReader> {
         // Do not hold the pool lock while opening or using a connection.
-        let cached = self
-            .idle
-            .lock()
-            .as_mut()
-            .ok_or(rusqlite::Error::InvalidQuery)?
-            .pop();
-        let conn = match cached {
-            Some(conn) => conn,
-            None => {
-                let conn =
-                    Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                conn.busy_timeout(Duration::from_secs(5))?;
-                conn.pragma_update(None, "cache_size", -self.cache_kb)?;
-                conn.pragma_update(None, "mmap_size", self.mmap_size)?;
-                conn
+        let (kept, cache_kb, mmap_size, settings) = {
+            let mut state = self.state.lock();
+            if !state.open {
+                return Err(rusqlite::Error::InvalidQuery.into());
             }
+            (state.idle.pop(), state.cache_kb, state.mmap_size, state.settings)
         };
+        let conn = match kept {
+            Some((conn, given)) if given == settings => return Ok((conn, settings)),
+            Some((conn, _)) => conn,
+            None => self.connect()?,
+        };
+        conn.pragma_update(None, "cache_size", -cache_kb)?;
+        conn.pragma_update(None, "mmap_size", mmap_size)?;
+        Ok((conn, settings))
+    }
 
+    fn connect(&self) -> Result<Connection, NoReader> {
+        let opened = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+        if self.file.is_some() && file_key(Path::new(&self.path)) != self.file {
+            return Err(NoReader::OtherFile);
+        }
+        let conn = opened?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
+        Ok(conn)
+    }
+
+    /// Run `operation` on a reader and keep it for the next one. Also tells whether the
+    /// file could not be reached.
+    pub(crate) fn run<T, E>(
+        &self,
+        (conn, settings): (Connection, u64),
+        snapshot: bool,
+        operation: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> (Result<T, E>, bool)
+    where
+        E: From<rusqlite::Error>,
+    {
         // Metadata and payload reads must observe the same committed version.
-        let (result, cleanup) = if snapshot {
-            let tx = conn.unchecked_transaction()?;
-            let result = operation(&tx);
-            (result, tx.rollback())
-        } else {
-            let result = operation(&conn);
-            let cleanup = if conn.is_autocommit() {
-                Ok(())
-            } else {
-                conn.execute_batch("ROLLBACK")
-            };
-            (result, cleanup)
-        };
-
-        if cleanup.is_ok() {
-            let mut idle = self.idle.lock();
-            if let Some(idle) = idle.as_mut() {
-                if idle.len() < self.idle_limit {
-                    idle.push(conn);
-                }
+        if snapshot {
+            if let Err(error) = conn.execute_batch("BEGIN DEFERRED") {
+                return (Err(error.into()), out_of_reach(&conn));
             }
         }
+        let result = operation(&conn);
+        let lost = result.is_err() && out_of_reach(&conn);
+        let cleanup = if conn.is_autocommit() {
+            Ok(())
+        } else {
+            conn.execute_batch("ROLLBACK")
+        };
 
-        let value = result?;
-        cleanup?;
-        Ok(value)
+        if cleanup.is_ok() && !lost {
+            let mut state = self.state.lock();
+            if state.open && state.idle.len() < state.idle_limit {
+                state.idle.push((conn, settings));
+            }
+        }
+        let result = result.and_then(|value| cleanup.map(|()| value).map_err(E::from));
+        (result, lost)
     }
 
     /// SQLite page-cache allocation of idle connections, not total process RSS.
     pub fn stats(&self) -> (usize, i64) {
-        let guard = self.idle.lock();
-        let idle = guard.as_deref().unwrap_or(&[]);
-        let bytes = idle
+        let state = self.state.lock();
+        let bytes = state
+            .idle
             .iter()
-            .map(|conn| {
+            .map(|(conn, _)| {
                 let mut current = 0;
                 let mut highwater = 0;
                 // Each idle connection is exclusively owned under the pool lock.
                 unsafe {
-                    rusqlite::ffi::sqlite3_db_status(
+                    ffi::sqlite3_db_status(
                         conn.handle(),
-                        rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+                        ffi::SQLITE_DBSTATUS_CACHE_USED,
                         &mut current,
                         &mut highwater,
                         0,
@@ -118,18 +195,30 @@ impl ReadPool {
                 i64::from(current)
             })
             .sum();
-        (idle.len(), bytes)
+        (state.idle.len(), bytes)
     }
 
     pub fn clear(&self) {
-        if let Some(idle) = self.idle.lock().as_mut() {
-            idle.clear();
-        }
+        let retired = std::mem::take(&mut self.state.lock().idle);
+        drop(retired);
     }
 
     pub fn close(&self) {
         // Leased readers finish normally but cannot be returned to a closed pool.
-        let retired = self.idle.lock().take();
-        drop(retired);
+        self.state.lock().open = false;
+        self.clear();
     }
+}
+
+/// The code of the last failure on `conn`.
+pub(crate) fn last_code(conn: &Connection) -> i32 {
+    // The caller has the connection to itself.
+    unsafe { ffi::sqlite3_extended_errcode(conn.handle()) }
+}
+
+/// Whether the last failure on `conn` was one of reaching the file.
+pub(crate) fn out_of_reach(conn: &Connection) -> bool {
+    let code = last_code(conn);
+    code == ffi::SQLITE_READONLY_DBMOVED
+        || matches!(code & 0xff, ffi::SQLITE_IOERR | ffi::SQLITE_CANTOPEN | ffi::SQLITE_NOTADB)
 }

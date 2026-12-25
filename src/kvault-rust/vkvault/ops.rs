@@ -3,24 +3,17 @@
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 
 use super::core::VectorKVault;
+use crate::common::opening::Writing;
+use crate::common::VaultError;
 use crate::kv::autopacker::ValueKey;
 
-fn sql_error(error: rusqlite::Error) -> PyErr {
-    PyRuntimeError::new_err(error.to_string())
-}
-
 impl VectorKVault {
-    fn pack_value(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-        let packer = *self.auto_packer.lock();
-        if let Some(packer) = packer {
-            let (bytes, encoding) = packer.serialize(py, value)?;
-            Ok(self.encode_value(&bytes, encoding))
-        } else {
-            self.extract_bytes(value)
-        }
+    fn value_ref(&self, conn: &Writing<'_>, id: i64) -> Result<Option<i64>, VaultError> {
+        let sql = format!("SELECT value_ref FROM {} WHERE rowid = ?1", self.table);
+        Ok(conn.query_row(&sql, [id], |row| row.get(0)).optional()?)
     }
 
     pub fn insert(
@@ -32,31 +25,24 @@ impl VectorKVault {
     ) -> PyResult<i64> {
         self.ensure_writable()?;
         let vector_blob = self.prepare_vector_blob(vector)?;
-        let value_bytes = self.pack_value(py, value)?;
+        let value_bytes = self.values.pack(py, value)?;
 
-        py.allow_threads(|| {
-            let mut conn = self.conn.lock();
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
-            let value_id: i64 = tx
-                .query_row(
+        Ok(py.allow_threads(|| {
+            self.write(|conn| {
+                let value_id: i64 = conn.query_row(
                     &format!("INSERT INTO {}_values (value) VALUES (?1) RETURNING id", self.table),
                     params![value_bytes],
                     |row| row.get(0),
-                )
-                .map_err(sql_error)?;
+                )?;
 
-            // Both tables become visible together, or neither is published.
-            tx.execute(
-                &format!("INSERT INTO {} (vector, value_ref) VALUES (?1, ?2)", self.table),
-                params![vector_blob, value_id],
-            )
-            .map_err(sql_error)?;
-            let id = tx.last_insert_rowid();
-            tx.commit().map_err(sql_error)?;
-            Ok(id)
-        })
+                // Both tables become visible together, or neither is published.
+                conn.execute(
+                    &format!("INSERT INTO {} (vector, value_ref) VALUES (?1, ?2)", self.table),
+                    params![vector_blob, value_id],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
+        })?)
     }
 
     pub fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(Py<PyBytes>, PyObject)> {
@@ -67,39 +53,30 @@ impl VectorKVault {
                  JOIN {}_values b ON v.value_ref = b.id WHERE v.rowid = ?1",
                     self.table, self.table,
                 );
-                conn.prepare_cached(&sql)?
+                Ok(conn
+                    .prepare_cached(&sql)?
                     .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()
+                    .optional()?)
             })
         })?;
         let (vector, value) =
             result.ok_or_else(|| PyRuntimeError::new_err(format!("ID {id} not found")))?;
-        let value = self.decode_and_deserialize(py, ValueKey::Id(id), &value)?;
+        let value = self.values.unpack(py, ValueKey::Id(id), &value)?;
         Ok((PyBytes::new(py, &vector).unbind(), value))
     }
 
     pub fn delete(&self, id: i64) -> PyResult<()> {
         self.ensure_writable()?;
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        let value_id: Option<i64> = tx
-            .query_row(
-                &format!("SELECT value_ref FROM {} WHERE rowid = ?1", self.table),
-                [id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_error)?;
-
-        if let Some(value_id) = value_id {
-            tx.execute(&format!("DELETE FROM {} WHERE rowid = ?1", self.table), [id])
-                .map_err(sql_error)?;
-            tx.execute(&format!("DELETE FROM {}_values WHERE id = ?1", self.table), [value_id])
-                .map_err(sql_error)?;
-        }
-        tx.commit().map_err(sql_error)
+        Ok(self.write(|conn| {
+            if let Some(value_id) = self.value_ref(conn, id)? {
+                conn.execute(&format!("DELETE FROM {} WHERE rowid = ?1", self.table), [id])?;
+                conn.execute(
+                    &format!("DELETE FROM {}_values WHERE id = ?1", self.table),
+                    [value_id],
+                )?;
+            }
+            Ok(())
+        })?)
     }
 
     pub fn update(
@@ -116,36 +93,27 @@ impl VectorKVault {
         let vector_blob = vector
             .map(|value| self.prepare_vector_blob(value))
             .transpose()?;
-        let value_bytes = value.map(|value| self.pack_value(py, value)).transpose()?;
+        let value_bytes = value.map(|value| self.values.pack(py, value)).transpose()?;
 
-        py.allow_threads(|| {
-            let mut conn = self.conn.lock();
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
-            let value_id: i64 = tx
-                .query_row(
-                    &format!("SELECT value_ref FROM {} WHERE rowid = ?1", self.table),
-                    [id],
-                    |r| r.get(0),
-                )
-                .map_err(|error| PyRuntimeError::new_err(format!("ID {id} not found: {error}")))?;
-
-            if let Some(vector_blob) = vector_blob {
-                tx.execute(
-                    &format!("UPDATE {} SET vector = ?1 WHERE rowid = ?2", self.table),
-                    params![vector_blob, id],
-                )
-                .map_err(sql_error)?;
-            }
-            if let Some(value_bytes) = value_bytes {
-                tx.execute(
-                    &format!("UPDATE {}_values SET value = ?1 WHERE id = ?2", self.table),
-                    params![value_bytes, value_id],
-                )
-                .map_err(sql_error)?;
-            }
-            tx.commit().map_err(sql_error)
-        })
+        Ok(py.allow_threads(|| {
+            self.write(|conn| {
+                let value_id = self
+                    .value_ref(conn, id)?
+                    .ok_or_else(|| VaultError::NotFound(format!("ID {id} not found")))?;
+                if let Some(vector_blob) = vector_blob {
+                    conn.execute(
+                        &format!("UPDATE {} SET vector = ?1 WHERE rowid = ?2", self.table),
+                        params![vector_blob, id],
+                    )?;
+                }
+                if let Some(value_bytes) = value_bytes {
+                    conn.execute(
+                        &format!("UPDATE {}_values SET value = ?1 WHERE id = ?2", self.table),
+                        params![value_bytes, value_id],
+                    )?;
+                }
+                Ok(())
+            })
+        })?)
     }
 }

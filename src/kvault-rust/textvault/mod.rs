@@ -16,6 +16,9 @@ pub mod native;
 mod ops;
 #[cfg(feature = "python")]
 mod search;
+mod words;
+
+pub use words::Words;
 
 pub use native::{escape_fts5_query, TextRecord, TextSearchHit, TextVault};
 
@@ -25,6 +28,11 @@ use core::TextVault as PyTextVaultCore;
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3::types::PyDict;
+
+#[cfg(feature = "python")]
+use crate::common::opening::Wish;
+#[cfg(feature = "python")]
+use crate::vault::{_Vault, opening_for};
 
 /// TextVault - Full-text search with arbitrary values
 ///
@@ -53,15 +61,50 @@ impl _TextVault {
     ///     path: Database file path
     ///     table: Table name (default: "text_vault")
     ///     columns: List of indexed text columns (default: ["content"])
+    ///     words: "cjk" or "plain" (default: what the table says; "cjk" for a new one)
+    ///     compress: Whether new values are compressed (default: what the table says)
+    ///     vault: The opening to be a table of, in place of the one `path` leads to
     #[new]
-    #[pyo3(signature = (path, table="text_vault", columns=None))]
+    #[pyo3(signature = (path, table="text_vault", columns=None, read_only=false, words=None, compress=None, vault=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         path: &str,
         table: &str,
         columns: Option<Vec<String>>,
+        read_only: bool,
+        words: Option<&str>,
+        compress: Option<bool>,
+        vault: Option<PyRef<'_, _Vault>>,
     ) -> PyResult<Self> {
-        py.allow_threads(|| Ok(Self { inner: PyTextVaultCore::new(path, table, columns)? }))
+        let words = words
+            .map(|name| {
+                Words::from_name(name).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err("words must be \"cjk\" or \"plain\"")
+                })
+            })
+            .transpose()?;
+        let given = vault.map(|vault| vault.share()).transpose()?;
+        let inner = py.allow_threads(|| {
+            let (opening, patience) = opening_for(path, given, Wish::plain(read_only))?;
+            PyTextVaultCore::new(opening, patience, table, columns, words, compress)
+        })?;
+        Ok(Self { inner })
+    }
+
+    /// Let go of the file, which closes with its last table
+    fn close(&self, py: Python<'_>) {
+        py.allow_threads(|| self.inner.close());
+    }
+
+    /// How the text of this table is broken into words: "cjk" or "plain"
+    fn words(&self) -> &'static str {
+        self.inner.words.name()
+    }
+
+    /// Whether new values are compressed
+    fn compresses(&self) -> bool {
+        self.inner.values.compresses()
     }
 
     /// Insert a document with text content and value
@@ -126,7 +169,7 @@ impl _TextVault {
     ///     int | None: Row ID, None without a match
     #[pyo3(signature = (query))]
     fn best_match(&self, py: Python<'_>, query: &str) -> PyResult<Option<i64>> {
-        py.allow_threads(|| self.inner.best_match(query))
+        Ok(py.allow_threads(|| self.inner.best_match(query))?)
     }
 
     /// Search and return documents with their text content
@@ -250,7 +293,7 @@ impl _TextVault {
     ///     bool: True if exists
     #[pyo3(signature = (id))]
     fn exists(&self, py: Python<'_>, id: i64) -> PyResult<bool> {
-        py.allow_threads(|| self.inner.exists(id))
+        Ok(py.allow_threads(|| self.inner.exists(id))?)
     }
 
     /// Get total count of documents
@@ -258,7 +301,7 @@ impl _TextVault {
     /// Returns:
     ///     int: Number of documents
     fn count(&self, py: Python<'_>) -> PyResult<i64> {
-        py.allow_threads(|| self.inner.count())
+        Ok(py.allow_threads(|| self.inner.count())?)
     }
 
     /// Count documents matching a query
@@ -270,7 +313,7 @@ impl _TextVault {
     ///     int: Number of matching documents
     #[pyo3(signature = (query))]
     fn count_matches(&self, py: Python<'_>, query: &str) -> PyResult<i64> {
-        py.allow_threads(|| self.inner.count_matches(query))
+        Ok(py.allow_threads(|| self.inner.count_matches(query))?)
     }
 
     /// Get TextVault info
@@ -304,7 +347,7 @@ impl _TextVault {
     ///     list: Rowids in the vault
     #[pyo3(signature = (limit=None, offset=None))]
     fn keys(&self, py: Python<'_>, limit: Option<i64>, offset: Option<i64>) -> PyResult<Vec<i64>> {
-        py.allow_threads(|| self.inner.keys(limit, offset))
+        Ok(py.allow_threads(|| self.inner.keys(limit, offset))?)
     }
 
     // ----------------------------
@@ -324,12 +367,13 @@ impl _TextVault {
     ///     use_pickle: Allow pickle for custom objects as last resort (default: True)
     #[pyo3(signature = (use_pickle=true))]
     fn enable_auto_pack(&self, use_pickle: bool) -> PyResult<()> {
-        self.inner.enable_auto_pack(use_pickle)
+        self.inner.values.enable_auto_pack(use_pickle);
+        Ok(())
     }
 
     /// Disable auto-packing (return to bytes-only mode)
     fn disable_auto_pack(&self) {
-        self.inner.disable_auto_pack()
+        self.inner.values.disable_auto_pack()
     }
 
     /// Check if auto-packing is enabled
@@ -337,17 +381,17 @@ impl _TextVault {
     /// Returns:
     ///     bool: True if auto-packing is enabled
     fn auto_pack_enabled(&self) -> bool {
-        self.inner.auto_pack_enabled()
+        self.inner.values.packer().is_some()
     }
 
     /// Enable header format for new writes
     fn enable_headers(&self) {
-        self.inner.enable_headers()
+        self.inner.values.set_headers(true)
     }
 
     /// Disable header format (return to raw bytes mode)
     fn disable_headers(&self) {
-        self.inner.disable_headers()
+        self.inner.values.set_headers(false)
     }
 
     /// Check if headers are enabled
@@ -355,7 +399,7 @@ impl _TextVault {
     /// Returns:
     ///     bool: True if headers are enabled
     fn headers_enabled(&self) -> bool {
-        self.inner.headers_enabled()
+        self.inner.values.has_headers()
     }
 }
 

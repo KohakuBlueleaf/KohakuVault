@@ -44,14 +44,14 @@ impl VectorKVault {
                 let rows = statement.query_map(params![query_blob, limit], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })?;
-                rows.collect()
+                Ok(rows.collect::<Result<_, _>>()?)
             })
         })?;
 
         // Decode only after releasing the SQLite snapshot and connection.
         rows.into_iter()
             .map(|(id, distance, value)| {
-                Ok((id, distance, self.decode_and_deserialize(py, ValueKey::Id(id), &value)?))
+                Ok((id, distance, self.values.unpack(py, ValueKey::Id(id), &value)?))
             })
             .collect()
     }

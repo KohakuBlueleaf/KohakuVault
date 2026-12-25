@@ -12,6 +12,9 @@ use core::VectorKVault;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use crate::common::opening::{Sizes, Wish};
+use crate::vault::{_Vault, opening_for};
+
 /// VectorKVault - Vector similarity search with arbitrary values
 ///
 /// Schema:
@@ -39,8 +42,11 @@ impl _VectorKVault {
     ///     dimensions: Vector dimensions (required)
     ///     metric: Distance metric - "cosine", "l2", "l1", or "hamming" (default: "cosine")
     ///     vector_type: Element type - "f32", "int8", or "bit" (default: "f32")
+    ///     compress: Whether new values are compressed (default: what the table says)
+    ///     vault: The opening to be a table of, in place of the one `path` leads to
     #[new]
-    #[pyo3(signature = (path, table="vec_kvault", dimensions=768, metric="cosine", vector_type="f32", read_only=false))]
+    #[pyo3(signature = (path, table="vec_kvault", dimensions=768, metric="cosine", vector_type="f32", read_only=false, compress=None, vault=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         path: &str,
@@ -49,11 +55,29 @@ impl _VectorKVault {
         metric: &str,
         vector_type: &str,
         read_only: bool,
+        compress: Option<bool>,
+        vault: Option<PyRef<'_, _Vault>>,
     ) -> PyResult<Self> {
+        let given = vault.map(|vault| vault.share()).transpose()?;
+        let mut wish = Wish::plain(read_only);
+        wish.make_folders = true;
+        wish.sizes = Sizes { mmap_size: 268_435_456, ..Sizes::PLAIN };
         let inner = py.allow_threads(|| {
-            VectorKVault::new(path, table, dimensions, metric, vector_type, read_only)
+            let shape = VectorKVault::shape(dimensions, metric, vector_type)?;
+            let (opening, patience) = opening_for(path, given, wish)?;
+            VectorKVault::new(opening, patience, table, shape, compress)
         })?;
         Ok(Self { inner })
+    }
+
+    /// Let go of the file, which closes with its last table
+    fn close(&self, py: Python<'_>) {
+        py.allow_threads(|| self.inner.close());
+    }
+
+    /// Whether new values are compressed
+    fn compresses(&self) -> bool {
+        self.inner.values.compresses()
     }
 
     /// Insert a vector-value pair
@@ -164,7 +188,7 @@ impl _VectorKVault {
     ///     bool: True if exists
     #[pyo3(signature = (id))]
     fn exists(&self, py: Python<'_>, id: i64) -> PyResult<bool> {
-        py.allow_threads(|| self.inner.exists(id))
+        Ok(py.allow_threads(|| self.inner.exists(id))?)
     }
 
     /// Get total count of vectors
@@ -172,7 +196,7 @@ impl _VectorKVault {
     /// Returns:
     ///     int: Number of vectors
     fn count(&self, py: Python<'_>) -> PyResult<i64> {
-        py.allow_threads(|| self.inner.count())
+        Ok(py.allow_threads(|| self.inner.count())?)
     }
 
     /// Get VectorKVault info
@@ -196,12 +220,13 @@ impl _VectorKVault {
     ///     use_pickle: Allow pickle for custom objects as last resort (default: True)
     #[pyo3(signature = (use_pickle=true))]
     fn enable_auto_pack(&self, use_pickle: bool) -> PyResult<()> {
-        self.inner.enable_auto_pack(use_pickle)
+        self.inner.values.enable_auto_pack(use_pickle);
+        Ok(())
     }
 
     /// Disable auto-packing (return to bytes-only mode)
     fn disable_auto_pack(&self) {
-        self.inner.disable_auto_pack()
+        self.inner.values.disable_auto_pack()
     }
 
     /// Check if auto-packing is enabled
@@ -209,17 +234,17 @@ impl _VectorKVault {
     /// Returns:
     ///     bool: True if auto-packing is enabled
     fn auto_pack_enabled(&self) -> bool {
-        self.inner.auto_pack_enabled()
+        self.inner.values.packer().is_some()
     }
 
     /// Enable header format for new writes
     fn enable_headers(&self) {
-        self.inner.enable_headers()
+        self.inner.values.set_headers(true)
     }
 
     /// Disable header format (return to raw bytes mode)
     fn disable_headers(&self) {
-        self.inner.disable_headers()
+        self.inner.values.set_headers(false)
     }
 
     /// Check if headers are enabled
@@ -227,7 +252,7 @@ impl _VectorKVault {
     /// Returns:
     ///     bool: True if headers are enabled
     fn headers_enabled(&self) -> bool {
-        self.inner.headers_enabled()
+        self.inner.values.has_headers()
     }
 }
 

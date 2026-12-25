@@ -1,15 +1,17 @@
 //! Explicit, eagerly materialized batches. No Python callbacks run under SQL locks.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 
 use super::_KVault;
+use super::autopacker::ValueKey;
+use super::cache::{upsert_sql, Entry};
 use super::ops::to_key_bytes;
+use crate::common::opening::Steps;
 use crate::common::VaultError;
 
 /// Copy references using the builtin container APIs, never arbitrary iteration.
@@ -48,14 +50,14 @@ impl _KVault {
         for pair in &pairs {
             let key = to_key_bytes(py, pair[0].bind(py))?;
             let value = pair[1].bind(py);
-            let data = self.pack_value(py, value)?;
+            let data = self.values.pack_bytes_like(py, value)?;
             encoded.push((key, data));
         }
 
         Ok(py.allow_threads(|| -> Result<(), VaultError> {
-            let _mutation = self.mutation_gate.write().unwrap();
             self.ensure_open()?;
-            if self.cache_locked.load(Ordering::Relaxed) && self.cache.lock().unwrap().is_some() {
+            let opening = self.opening()?;
+            if !opening.in_batch() && self.waiting.is_locked() && self.waiting.is_enabled() {
                 return Err(VaultError::Cache(
                     "batch write prohibited while cache is locked".into(),
                 ));
@@ -63,27 +65,16 @@ impl _KVault {
             if encoded.is_empty() {
                 return Ok(());
             }
-            let mut conn = self.connection()?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let sql = format!(
-                "INSERT INTO {}(key, value) VALUES (?1, ?2) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                self.table
-            );
-            {
-                let mut stmt = tx.prepare_cached(&sql)?;
+            opening.write(self.patience, Steps::Several, |writing| {
+                let mut upsert = writing.prepare_cached(&upsert_sql(&self.table))?;
                 for (key, value) in &encoded {
-                    stmt.execute(params![key, value])?;
+                    upsert.execute(params![key, value])?;
                 }
-            }
-            tx.commit()?;
-            // Keep both mutation admission and the writer connection blocked
-            // until stale pending values are gone. On any SQL/commit failure,
-            // the transaction rolls back and pending entries remain untouched.
-            for (key, _) in &encoded {
-                self.remove_pending(key);
-            }
-            Ok(())
+                for (key, _) in &encoded {
+                    writing.wrote(&self.waiting, key);
+                }
+                Ok(())
+            })
         })?)
     }
 
@@ -103,21 +94,22 @@ impl _KVault {
         let values = py.allow_threads(|| -> Result<Vec<Option<Arc<Vec<u8>>>>, VaultError> {
             self.ensure_open()?;
             // Clone only matching Arc handles, not the whole cache or payloads.
-            let mut values: Vec<_> = {
-                let guard = self.cache.lock().unwrap();
-                keys.iter()
-                    .map(|key| guard.as_ref().and_then(|cache| cache.get(key)))
-                    .collect()
-            };
-            if values.iter().any(Option::is_none) {
+            let opening = self.opening()?;
+            let waiting: Vec<Option<Entry>> = keys
+                .iter()
+                .map(|key| self.waiting_entry(&opening, key))
+                .collect();
+            let known: Vec<bool> = waiting.iter().map(Option::is_some).collect();
+            let mut values: Vec<_> = waiting.into_iter().map(Option::flatten).collect();
+            if !known.iter().all(|known| *known) {
                 self.with_reader(|conn| {
                     // All committed lookups share one snapshot, not one
                     // transaction per key. Pending values take precedence.
                     let sql = format!("SELECT value FROM {} WHERE key = ?1", self.table);
                     {
                         let mut stmt = conn.prepare_cached(&sql)?;
-                        for (key, value) in keys.iter().zip(values.iter_mut()) {
-                            if value.is_none() {
+                        for ((key, value), known) in keys.iter().zip(values.iter_mut()).zip(known) {
+                            if !known {
                                 let stored: Option<Vec<u8>> =
                                     stmt.query_row([key], |row| row.get(0)).optional()?;
                                 *value = stored.map(Arc::new);
@@ -136,7 +128,7 @@ impl _KVault {
         keys.iter()
             .zip(values)
             .map(|(key, value)| match value {
-                Some(value) => self.decode_result(py, key, value.as_slice()),
+                Some(value) => self.values.unpack(py, ValueKey::Bytes(key), &value),
                 None => Ok(default.clone_ref(py)),
             })
             .collect()

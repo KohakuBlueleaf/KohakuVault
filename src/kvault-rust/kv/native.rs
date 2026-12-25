@@ -2,8 +2,8 @@
 //!
 //! Uses the exact same SQLite schema, metadata table, 10-byte encoding headers,
 //! write-back cache, and pooled read-only snapshots as the Python `_KVault` binding.
+//! Each handle has an opening of its own: it takes no part in batches of a Python `Vault`.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -13,7 +13,8 @@ use rusqlite::{
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use super::cache::{KvCache, SharedValue};
+use super::cache::{merged_page, Entry, KvCache, Page, SharedValue};
+use super::compress::{expand, is_compressed};
 use super::header::{EncodingType, Header, HEADER_SIZE};
 use crate::common::meta::{MetaTable, KV_FEATURES_KEY, KV_FEATURE_HEADERS};
 use crate::common::read_pool::ReadPool;
@@ -68,6 +69,14 @@ fn validate_identifier(name: &str) -> Result<(), VaultError> {
         )));
     }
     Ok(())
+}
+
+/// The bytes behind a stored value that may be compressed.
+fn expanded(stored: Vec<u8>) -> Result<Vec<u8>, VaultError> {
+    if !is_compressed(&stored) {
+        return Ok(stored);
+    }
+    Ok(expand(&stored).map_err(VaultError::Codec)?.into_owned())
 }
 
 fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -226,13 +235,7 @@ impl KVault {
         let count = batch.map.len();
         let result = (|| -> Result<(), VaultError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let sql = format!("INSERT OR REPLACE INTO {} (key, value) VALUES (?1, ?2)", self.table);
-            {
-                let mut stmt = tx.prepare_cached(&sql)?;
-                for (key, value) in &batch.map {
-                    stmt.execute(params![key, value.as_slice()])?;
-                }
-            }
+            batch.write(&tx, &self.table)?;
             tx.commit()?;
             Ok(())
         })();
@@ -322,19 +325,28 @@ impl KVault {
         Ok(entries.len())
     }
 
+    fn waiting(&self, key: &[u8]) -> Option<Entry> {
+        self.cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|c| c.look(key))
+    }
+
     /// Read raw bytes at `key`. Returns `Ok(None)` if absent.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, VaultError> {
         self.ensure_open()?;
-        if let Some(cached) = self.cache.lock().unwrap().as_ref().and_then(|c| c.get(key)) {
-            return Ok(Some((*cached).clone()));
+        if let Some(entry) = self.waiting(key) {
+            return Ok(entry.map(|value| (*value).clone()));
         }
-        self.with_point_reader(|conn| {
+        let stored: Option<Vec<u8>> = self.with_point_reader(|conn| {
             let sql = format!("SELECT value FROM {} WHERE key = ?1", self.table);
             Ok(conn
                 .prepare_cached(&sql)?
                 .query_row([key], |row| row.get(0))
                 .optional()?)
-        })
+        })?;
+        stored.map(expanded).transpose()
     }
 
     /// Read multiple keys in input order using one consistent snapshot.
@@ -345,12 +357,10 @@ impl KVault {
         }
         let mut results: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
         let mut misses: Vec<(usize, &[u8])> = Vec::new();
-        {
-            let guard = self.cache.lock().unwrap();
-            for (idx, key) in keys.iter().enumerate() {
-                if let Some(cached) = guard.as_ref().and_then(|c| c.get(key)) {
-                    results.push(Some((*cached).clone()));
-                } else {
+        for (idx, key) in keys.iter().enumerate() {
+            match self.waiting(key) {
+                Some(entry) => results.push(entry.map(|value| (*value).clone())),
+                None => {
                     results.push(None);
                     misses.push((idx, *key));
                 }
@@ -363,7 +373,8 @@ impl KVault {
             let sql = format!("SELECT value FROM {} WHERE key = ?1", self.table);
             let mut stmt = conn.prepare_cached(&sql)?;
             for (idx, key) in misses {
-                results[idx] = stmt.query_row([key], |row| row.get(0)).optional()?;
+                let stored = stmt.query_row([key], |row| row.get(0)).optional()?;
+                results[idx] = stored.map(expanded).transpose()?;
             }
             Ok(())
         })?;
@@ -409,14 +420,8 @@ impl KVault {
     /// Check if `key` exists.
     pub fn exists(&self, key: &[u8]) -> Result<bool, VaultError> {
         self.ensure_open()?;
-        if self
-            .cache
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|c| c.contains_key(key))
-        {
-            return Ok(true);
+        if let Some(entry) = self.waiting(key) {
+            return Ok(entry.is_some());
         }
         self.with_point_reader(|conn| {
             let sql = format!("SELECT 1 FROM {} WHERE key = ?1", self.table);
@@ -514,11 +519,27 @@ impl KVault {
         if limit == Some(0) {
             return Ok(Vec::new());
         }
-        let sql_limit = limit
-            .map(i64::try_from)
-            .transpose()
-            .map_err(|_| VaultError::Invalid("iteration limit is too large".into()))?
-            .unwrap_or(-1);
+        if limit.is_some_and(|limit| i64::try_from(limit).is_err()) {
+            return Err(VaultError::Invalid("iteration limit is too large".into()));
+        }
+        merged_page(
+            limit,
+            after.map(<[u8]>::to_vec),
+            |after, limit| match self.cache.lock().unwrap().as_ref() {
+                Some(cache) => cache.page(prefix, after, limit),
+                None => Page { map: Default::default(), complete_to: None },
+            },
+            |after, limit| self.stored_page(prefix, limit, after, include_values),
+        )
+    }
+
+    fn stored_page(
+        &self,
+        prefix: Option<&[u8]>,
+        limit: Option<usize>,
+        after: Option<&[u8]>,
+        include_values: bool,
+    ) -> Result<Vec<(Vec<u8>, SharedValue)>, VaultError> {
         let fields = if include_values { "key, value" } else { "key" };
         let mut sql = format!("SELECT {fields} FROM {} WHERE 1 = 1", self.table);
         let mut parameters = Vec::<Value>::new();
@@ -536,39 +557,27 @@ impl KVault {
             parameters.push(Value::Blob(a.to_vec()));
         }
         sql.push_str(" ORDER BY key LIMIT ?");
-        parameters.push(Value::Integer(sql_limit));
-
-        let pending = {
-            let guard = self.cache.lock().unwrap();
-            guard
-                .as_ref()
-                .map(|c| c.page(prefix, after, limit, include_values))
-                .unwrap_or_default()
-        };
+        parameters.push(Value::Integer(limit.map_or(-1, |limit| limit as i64)));
 
         let empty: SharedValue = Arc::new(Vec::new());
-        let rows: Vec<(Vec<u8>, SharedValue)> = self.with_reader(|conn| {
+        self.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
             let mapped = stmt.query_map(params_from_iter(parameters), |row| {
-                let val = if include_values {
-                    Arc::new(row.get::<_, Vec<u8>>(1)?)
+                let value = if include_values {
+                    Some(row.get::<_, Vec<u8>>(1)?)
                 } else {
-                    Arc::clone(&empty)
+                    None
                 };
-                Ok((row.get::<_, Vec<u8>>(0)?, val))
+                Ok((row.get::<_, Vec<u8>>(0)?, value))
             })?;
-            Ok(mapped.collect::<Result<Vec<_>, _>>()?)
-        })?;
-
-        if pending.is_empty() {
-            return Ok(rows);
-        }
-        let mut merged: BTreeMap<_, _> = rows.into_iter().collect();
-        merged.extend(pending);
-        Ok(merged
-            .into_iter()
-            .take(limit.unwrap_or(usize::MAX))
-            .collect())
+            mapped
+                .map(|row| {
+                    let (key, value) = row?;
+                    let value = value.map(expanded).transpose()?;
+                    Ok((key, value.map_or_else(|| Arc::clone(&empty), Arc::new)))
+                })
+                .collect()
+        })
     }
 
     /// Passively checkpoint the SQLite WAL.

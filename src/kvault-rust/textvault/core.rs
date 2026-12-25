@@ -3,51 +3,55 @@
 //! TextVault provides full-text search using SQLite's FTS5 extension with BM25 ranking.
 //! It also supports exact key-value lookups using FTS5 exact phrase matching.
 
-use crate::kv::autopacker::{AutoPacker, ValueKey};
-use crate::kv::header::EncodingType;
+use std::sync::Arc;
+use std::time::Duration;
+
 use parking_lot::Mutex;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyPermissionError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::PyDict;
 use rusqlite::Connection;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::words::Words;
+use crate::common::meta::{self, MetaTable};
+use crate::common::opening::{Opening, Steps, Writing};
+use crate::common::VaultError;
+use crate::kv::values::Values;
 
 /// TextVault - Full-text search with arbitrary values
 ///
 /// Uses SQLite's FTS5 extension for text indexing with BM25 ranking.
 /// Supports multiple indexed text columns and exact match lookups.
 pub struct TextVault {
-    pub(crate) conn: Mutex<Connection>,
+    slot: Mutex<Option<Arc<Opening>>>,
+    patience: Duration,
+    read_only: bool,
     pub(crate) table: String,
     pub(crate) columns: Vec<String>,
-    pub(crate) use_headers: AtomicBool,
-    pub(crate) auto_packer: Mutex<Option<AutoPacker>>,
+    pub(crate) words: Words,
+    pub(crate) values: Values,
 }
 
 impl TextVault {
-    /// Create or open a TextVault
+    /// Create or open the table `table` of an opening
     ///
     /// Args:
-    ///     path: Database file path
-    ///     table: Table name (default: "text_vault")
     ///     columns: List of indexed text columns (default: ["content"])
-    pub fn new(path: &str, table: &str, columns: Option<Vec<String>>) -> PyResult<Self> {
-        let conn = Connection::open(path)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to open database: {}", e)))?;
-
-        // Configure SQLite for performance
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to set WAL mode: {}", e)))?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to set synchronous: {}", e)))?;
-        conn.pragma_update(None, "temp_store", "MEMORY")
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to set temp_store: {}", e)))?;
-
+    ///     words: How text is broken into words (default: what the table says)
+    ///     compress: Whether new values are compressed (default: what the table says)
+    pub(crate) fn new(
+        opening: Arc<Opening>,
+        patience: Duration,
+        table: &str,
+        columns: Option<Vec<String>>,
+        words: Option<Words>,
+        compress: Option<bool>,
+    ) -> PyResult<Self> {
         // Default to single "content" column if none specified
-        let cols = columns.unwrap_or_else(|| vec!["content".to_string()]);
+        let columns = columns.unwrap_or_else(|| vec!["content".to_string()]);
 
         // Validate column names (must be valid SQL identifiers)
-        for col in &cols {
+        for col in &columns {
             if col.is_empty() || col.chars().any(|c| !c.is_alphanumeric() && c != '_') {
                 return Err(PyValueError::new_err(format!(
                     "Invalid column name: '{}'. Column names must contain only alphanumeric characters and underscores.",
@@ -56,60 +60,110 @@ impl TextVault {
             }
         }
 
-        let tv = Self {
-            conn: Mutex::new(conn),
+        let (words, compress) =
+            Self::prepare_tables(&opening, patience, table, &columns, words, compress)?;
+        Ok(Self {
+            read_only: opening.is_read_only(),
+            slot: Mutex::new(Some(opening)),
+            patience,
             table: table.to_string(),
-            columns: cols,
-            use_headers: AtomicBool::new(true), // DEFAULT: headers enabled for auto-packing
-            auto_packer: Mutex::new(Some(AutoPacker::new(true))), // DEFAULT: auto-pack enabled
-        };
-
-        tv.create_tables()?;
-        Ok(tv)
+            columns,
+            words,
+            values: Values::new(compress),
+        })
     }
 
-    /// Create tables if they don't exist
-    fn create_tables(&self) -> PyResult<()> {
-        let conn = self.conn.lock();
-
-        // Build column specification for FTS5
-        // value_ref is marked as UNINDEXED since it's just a reference
-        let indexed_cols = self.columns.join(", ");
-        let create_fts = format!(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS {} USING fts5({}, value_ref UNINDEXED)",
-            &self.table, indexed_cols
-        );
-
-        conn.execute(&create_fts, [])
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create FTS5 table: {}", e)))?;
-
-        // Create values blob table (same pattern as VectorKVault)
-        let create_values_table = format!(
-            "CREATE TABLE IF NOT EXISTS {}_values (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                value BLOB NOT NULL
-            )",
-            &self.table
-        );
-
-        conn.execute(&create_values_table, []).map_err(|e| {
-            PyRuntimeError::new_err(format!("Failed to create values table: {}", e))
+    /// Create tables if they don't exist, and tell how they keep text and values
+    fn prepare_tables(
+        opening: &Opening,
+        patience: Duration,
+        table: &str,
+        columns: &[String],
+        words: Option<Words>,
+        compress: Option<bool>,
+    ) -> Result<(Words, bool), VaultError> {
+        let values = format!("{table}_values");
+        let (there, whole, marked_words, marked_compress) = opening.peek(patience, |conn| {
+            Ok((
+                MetaTable::has_tables(conn, &[table])?,
+                MetaTable::has_tables(conn, &[table, &values])?,
+                MetaTable::mark(conn, meta::WORDS_MARK, table)?,
+                MetaTable::mark(conn, meta::COMPRESS_MARK, table)?.is_some(),
+            ))
         })?;
+        // A table without a mark is as it is written: plain, unless the caller knows better.
+        let words = match marked_words.as_deref().and_then(Words::from_name) {
+            Some(marked) if there => marked,
+            _ if there => words.unwrap_or(Words::Plain),
+            _ => words.unwrap_or(Words::DEFAULT),
+        };
+        let compress = compress.unwrap_or(marked_compress);
+        if opening.is_read_only() {
+            opening.read(patience, false, |conn| {
+                conn.prepare(&format!("SELECT rowid FROM {table} LIMIT 0"))?;
+                Ok::<_, VaultError>(())
+            })?;
+            return Ok((words, marked_compress));
+        }
+        if whole && compress == marked_compress {
+            return Ok((words, compress));
+        }
 
-        Ok(())
+        opening.write(patience, Steps::Several, |writing| -> Result<(), VaultError> {
+            // value_ref is only a reference to the row of the values table
+            writing.make(format!(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS {table} USING fts5({}, value_ref UNINDEXED);",
+                columns.join(", ")
+            ))?;
+            writing.make(format!(
+                "CREATE TABLE IF NOT EXISTS {values} (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    value BLOB NOT NULL
+                );"
+            ))?;
+            writing.make(meta::META_SQL.to_string())?;
+            if !there {
+                writing.make(MetaTable::mark_sql(meta::WORDS_MARK, table, Some(words.name())))?;
+            }
+            if compress != marked_compress {
+                let value = compress.then_some("zlib");
+                writing.make(MetaTable::mark_sql(meta::COMPRESS_MARK, table, value))?;
+            }
+            Ok(())
+        })?;
+        Ok((words, compress))
     }
 
-    /// Extract bytes from Python object
-    pub(crate) fn extract_bytes(&self, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-        if let Ok(bytes) = obj.downcast::<PyBytes>() {
-            return Ok(bytes.as_bytes().to_vec());
-        }
+    fn opening(&self) -> Result<Arc<Opening>, VaultError> {
+        self.slot.lock().clone().ok_or(VaultError::Closed)
+    }
 
-        if let Ok(bytearray) = obj.extract::<Vec<u8>>() {
-            return Ok(bytearray);
-        }
+    /// Let go of the file, which closes with its last table
+    pub(crate) fn close(&self) {
+        let opening = self.slot.lock().take();
+        drop(opening);
+    }
 
-        Err(pyo3::exceptions::PyTypeError::new_err("Expected bytes or bytearray"))
+    pub(crate) fn read<T>(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        self.opening()?.read(self.patience, true, operation)
+    }
+
+    pub(crate) fn write<T>(
+        &self,
+        operation: impl FnOnce(&Writing<'_>) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        self.opening()?
+            .write(self.patience, Steps::Several, operation)
+    }
+
+    pub(crate) fn ensure_writable(&self) -> PyResult<()> {
+        if self.read_only {
+            return Err(PyPermissionError::new_err("TextVault is read-only"));
+        }
+        Ok(())
     }
 
     /// Get table information
@@ -117,152 +171,28 @@ impl TextVault {
         let dict = PyDict::new(py);
         dict.set_item("table", &self.table)?;
         dict.set_item("columns", &self.columns)?;
+        dict.set_item("words", self.words.name())?;
         dict.set_item("count", py.allow_threads(|| self.count())?)?;
 
         Ok(dict.unbind())
     }
 
     /// Get total count of documents
-    pub fn count(&self) -> PyResult<i64> {
-        let conn = self.conn.lock();
-        let count: i64 = conn
-            .query_row(&format!("SELECT COUNT(*) FROM {}", &self.table), [], |row| row.get(0))
-            .map_err(|e| PyRuntimeError::new_err(format!("Query failed: {}", e)))?;
-
-        Ok(count)
+    pub fn count(&self) -> Result<i64, VaultError> {
+        self.read(|conn| {
+            let sql = format!("SELECT COUNT(*) FROM {}", self.table);
+            Ok(conn.query_row(&sql, [], |row| row.get(0))?)
+        })
     }
 
     /// Check if ID exists
-    pub fn exists(&self, id: i64) -> PyResult<bool> {
-        let conn = self.conn.lock();
-        let count: i64 = conn
-            .query_row(
-                &format!("SELECT COUNT(*) FROM {} WHERE rowid = ?", &self.table),
-                rusqlite::params![id],
-                |row| row.get(0),
-            )
-            .map_err(|e| PyRuntimeError::new_err(format!("Query failed: {}", e)))?;
-
-        Ok(count > 0)
-    }
-
-    /// Encode value with header if headers are enabled and encoding is not Raw
-    ///
-    /// Exactly same behavior as KVault/VectorKVault:
-    /// - If headers disabled: return raw bytes
-    /// - If headers enabled AND encoding is Raw: return raw bytes
-    /// - If headers enabled AND encoding is not Raw: prepend header
-    pub(crate) fn encode_value(&self, data: &[u8], encoding: EncodingType) -> Vec<u8> {
-        let use_headers = self.use_headers.load(Ordering::Relaxed);
-
-        if !use_headers || encoding == EncodingType::Raw {
-            // Keep raw bytes as-is (no header)
-            data.to_vec()
-        } else {
-            // Add header for encoded data
-            use crate::kv::header::{Header, HEADER_SIZE};
-            let header = Header::new(encoding);
-            let mut result = Vec::with_capacity(HEADER_SIZE + data.len());
-            result.extend_from_slice(&header.encode());
-            result.extend_from_slice(data);
-            result
-        }
-    }
-
-    /// Decode value, stripping header if present
-    ///
-    /// Returns: (data, Option<Header>)
-    /// - If no header: returns (original_bytes, None)
-    /// - If header: returns (data_without_header, Some(header))
-    pub(crate) fn decode_value(
-        &self,
-        bytes: &[u8],
-    ) -> Result<(Vec<u8>, Option<crate::kv::header::Header>), String> {
-        use crate::kv::header::{Header, HEADER_SIZE};
-
-        match Header::decode(bytes)? {
-            Some(header) => {
-                if bytes.len() < HEADER_SIZE {
-                    return Err("Value too short for header".to_string());
-                }
-                Ok((bytes[HEADER_SIZE..].to_vec(), Some(header)))
-            }
-            None => {
-                // No header, return original bytes
-                Ok((bytes.to_vec(), None))
-            }
-        }
-    }
-
-    /// Enable auto-packing (allows arbitrary Python objects as values)
-    pub fn enable_auto_pack(&self, use_pickle: bool) -> PyResult<()> {
-        let mut guard = self.auto_packer.lock();
-        *guard = Some(AutoPacker::new(use_pickle));
-
-        // Also enable headers (required for auto-pack)
-        self.use_headers.store(true, Ordering::Relaxed);
-
-        Ok(())
-    }
-
-    /// Disable auto-packing (return to bytes-only mode)
-    pub fn disable_auto_pack(&self) {
-        let mut guard = self.auto_packer.lock();
-        *guard = None;
-    }
-
-    /// Check if auto-packing is enabled
-    pub fn auto_pack_enabled(&self) -> bool {
-        self.auto_packer.lock().is_some()
-    }
-
-    /// Enable header format for new writes
-    pub fn enable_headers(&self) {
-        self.use_headers.store(true, Ordering::Relaxed);
-    }
-
-    /// Disable header format (return to raw bytes mode)
-    pub fn disable_headers(&self) {
-        self.use_headers.store(false, Ordering::Relaxed);
-    }
-
-    /// Check if headers are enabled
-    pub fn headers_enabled(&self) -> bool {
-        self.use_headers.load(Ordering::Relaxed)
-    }
-
-    /// Decode and deserialize value (EXACTLY SAME AS KVault/VectorKVault)
-    ///
-    /// This method auto-decodes based on header if auto-pack is enabled
-    pub(crate) fn decode_and_deserialize(
-        &self,
-        py: Python<'_>,
-        key: ValueKey<'_>,
-        data: &[u8],
-    ) -> PyResult<PyObject> {
-        // Check if auto-pack is enabled for auto-decoding
-        let has_auto_pack = self.auto_packer.lock().is_some();
-
-        if has_auto_pack {
-            // Auto-decode based on header
-            let (decoded_data, header) = self
-                .decode_value(data)
-                .map_err(pyo3::exceptions::PyValueError::new_err)?;
-
-            if let Some(h) = header {
-                // Has header - auto-decode based on encoding type
-                let auto_pack_guard = self.auto_packer.lock();
-                if let Some(ref packer) = *auto_pack_guard {
-                    return packer.deserialize(py, &decoded_data, h.encoding, key);
-                }
-            }
-
-            // No header - return raw bytes
-            Ok(PyBytes::new(py, data).into())
-        } else {
-            // Auto-pack disabled - always return raw bytes
-            Ok(PyBytes::new(py, data).into())
-        }
+    pub fn exists(&self, id: i64) -> Result<bool, VaultError> {
+        self.read(|conn| {
+            let sql = format!("SELECT EXISTS(SELECT 1 FROM {} WHERE rowid = ?)", self.table);
+            Ok(conn
+                .prepare_cached(&sql)?
+                .query_row([id], |row| row.get(0))?)
+        })
     }
 
     /// Get the column names

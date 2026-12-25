@@ -10,7 +10,10 @@ use rusqlite::{
     params, params_from_iter, Connection, OpenFlags, OptionalExtension, TransactionBehavior,
 };
 
+use super::words::Words;
+use crate::common::meta::{self, MetaTable};
 use crate::common::VaultError;
+use crate::kv::compress::expand;
 
 /// One BM25-ranked search result from [`TextVault::search`].
 #[derive(Debug, Clone)]
@@ -38,6 +41,19 @@ fn validate_identifier(name: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// The bytes behind a stored value that may be compressed.
+fn value_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
+    let stored: Vec<u8> = row.get(index)?;
+    let value = expand(&stored).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Blob,
+            Box::new(VaultError::Codec(error)),
+        )
+    })?;
+    Ok(value.into_owned())
+}
+
 /// Escape an arbitrary string for literal FTS5 phrase matching.
 pub fn escape_fts5_query(query: &str) -> String {
     format!("\"{}\"", query.replace('"', "\"\""))
@@ -49,6 +65,7 @@ pub struct TextVault {
     table: String,
     columns: Vec<String>,
     read_only: bool,
+    words: Words,
 }
 
 impl TextVault {
@@ -75,7 +92,7 @@ impl TextVault {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_URI
         };
-        let conn = Connection::open_with_flags(path, flags)?;
+        let mut conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(Duration::from_secs(5))?;
 
         if !read_only {
@@ -84,23 +101,31 @@ impl TextVault {
             }
             let _ = conn.pragma_update(None, "synchronous", "NORMAL");
             let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        }
 
+        let marked = MetaTable::mark(&conn, meta::WORDS_MARK, table)?;
+        let mut words = marked
+            .and_then(|name| Words::from_name(&name))
+            .unwrap_or(Words::Plain);
+        if !read_only && !MetaTable::has_tables(&conn, &[table, &format!("{table}_values")])? {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Checked again now that nobody else can create it.
+            if !MetaTable::has_tables(&tx, &[table])? {
+                words = Words::DEFAULT;
+                MetaTable::ensure_table(&tx)?;
+                let mark = MetaTable::mark_sql(meta::WORDS_MARK, table, Some(words.name()));
+                tx.execute_batch(&mark)?;
+            }
             let indexed_cols = cols.join(", ");
-            conn.execute(
-                &format!(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS {table} USING fts5({indexed_cols}, value_ref UNINDEXED)"
-                ),
-                [],
-            )?;
-            conn.execute(
-                &format!(
-                    "CREATE TABLE IF NOT EXISTS {table}_values (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        value BLOB NOT NULL
-                    )"
-                ),
-                [],
-            )?;
+            tx.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS {table}
+                     USING fts5({indexed_cols}, value_ref UNINDEXED);
+                 CREATE TABLE IF NOT EXISTS {table}_values (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     value BLOB NOT NULL
+                 );"
+            ))?;
+            tx.commit()?;
         }
 
         Ok(Self {
@@ -108,6 +133,7 @@ impl TextVault {
             table: table.to_string(),
             columns: cols,
             read_only,
+            words,
         })
     }
 
@@ -140,7 +166,7 @@ impl TextVault {
         );
         let mut param_values: Vec<rusqlite::types::Value> = texts
             .iter()
-            .map(|s| rusqlite::types::Value::Text((*s).to_string()))
+            .map(|s| rusqlite::types::Value::Text(self.words.split(s).into_owned()))
             .collect();
         param_values.push(rusqlite::types::Value::Integer(value_id));
         tx.execute(&doc_sql, params_from_iter(param_values))?;
@@ -186,8 +212,7 @@ impl TextVault {
                 let value_id: i64 = val_stmt.query_row(params![value], |r| r.get(0))?;
                 let mut params_vec: Vec<rusqlite::types::Value> = texts
                     .iter()
-                    .cloned()
-                    .map(rusqlite::types::Value::Text)
+                    .map(|s| rusqlite::types::Value::Text(self.words.split(s).into_owned()))
                     .collect();
                 params_vec.push(rusqlite::types::Value::Integer(value_id));
                 doc_stmt.execute(params_from_iter(params_vec))?;
@@ -209,10 +234,11 @@ impl TextVault {
         if k == 0 || query.trim().is_empty() {
             return Ok(Vec::new());
         }
+        let query = self.words.split(query);
         let fts_query = if escape {
-            escape_fts5_query(query)
+            escape_fts5_query(&query)
         } else {
-            query.to_string()
+            query.into_owned()
         };
         let match_expr = match column {
             Some(col) => {
@@ -243,10 +269,10 @@ impl TextVault {
         let rows = stmt.query_map(params![match_expr, k as i64], |row| {
             let doc_id: i64 = row.get(0)?;
             let score: f64 = row.get(1)?;
-            let value: Vec<u8> = row.get(2)?;
+            let value = value_at(row, 2)?;
             let mut texts = Vec::with_capacity(col_count);
             for i in 0..col_count {
-                texts.push(row.get::<_, String>(3 + i)?);
+                texts.push(self.words.join(row.get(3 + i)?));
             }
             Ok(TextSearchHit { doc_id, score, texts, value })
         })?;
@@ -293,10 +319,10 @@ impl TextVault {
         let mut stmt = conn.prepare(&sql)?;
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TextRecord> {
             let doc_id: i64 = row.get(0)?;
-            let value: Vec<u8> = row.get(1)?;
+            let value = value_at(row, 1)?;
             let mut texts = Vec::with_capacity(col_count);
             for i in 0..col_count {
-                texts.push(row.get::<_, String>(2 + i)?);
+                texts.push(self.words.join(row.get(2 + i)?));
             }
             Ok(TextRecord { doc_id, texts, value })
         };
@@ -316,7 +342,7 @@ impl TextVault {
             t = self.table
         );
         Ok(conn
-            .query_row(&sql, params![doc_id], |r| r.get(0))
+            .query_row(&sql, params![doc_id], |row| value_at(row, 0))
             .optional()?)
     }
 

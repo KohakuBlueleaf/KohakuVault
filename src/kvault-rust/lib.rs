@@ -17,6 +17,8 @@ pub mod skiplist;
 pub mod textvault;
 pub mod tree;
 #[cfg(feature = "python")]
+mod vault;
+#[cfg(feature = "python")]
 mod vector_utils;
 #[cfg(feature = "python")]
 mod vkvault;
@@ -24,7 +26,7 @@ mod vkvault;
 pub use col::{ColError, ColResult, ColumnInfo, ColumnVault};
 pub use common::VaultError;
 pub use kv::{EncodingType, Header, HeaderFlags, KVault, KVaultOptions, HEADER_SIZE};
-pub use textvault::{escape_fts5_query, TextRecord, TextSearchHit, TextVault};
+pub use textvault::{escape_fts5_query, TextRecord, TextSearchHit, TextVault, Words};
 
 #[cfg(feature = "python")]
 mod py {
@@ -33,7 +35,36 @@ mod py {
     use sqlite_vec::sqlite3_vec_init;
     use std::ffi::c_char;
 
-    use crate::{col, kv, packer, skiplist, textvault, tree, vkvault};
+    use crate::common::opening::{hold_registry, release_registry, tell_tasks_apart};
+    use crate::{col, kv, packer, skiplist, textvault, tree, vault, vkvault};
+
+    static TASK_NOW: std::sync::OnceLock<Py<PyAny>> = std::sync::OnceLock::new();
+
+    /// Take `task_now`, which returns a number for the running task and 0 for none.
+    #[pyfunction]
+    fn _tell_tasks_apart(task_now: Py<PyAny>) {
+        let _ = TASK_NOW.set(task_now);
+        tell_tasks_apart(|| {
+            Python::with_gil(|py| {
+                TASK_NOW
+                    .get()
+                    .and_then(|task_now| task_now.call0(py).ok()?.extract(py).ok())
+                    .unwrap_or(0)
+            })
+        });
+    }
+
+    /// To be called right before the process is forked.
+    #[pyfunction]
+    fn _before_fork() {
+        hold_registry();
+    }
+
+    /// To be called right after, in both processes.
+    #[pyfunction]
+    fn _after_fork(in_child: bool) {
+        release_registry(in_child);
+    }
 
     // Register sqlite-vec once before concurrent connection creation.
     static VEC_INIT: std::sync::Once = std::sync::Once::new();
@@ -66,6 +97,11 @@ mod py {
         // Initialize sqlite-vec extension before anything else
         init_sqlite_vec()?;
 
+        m.add_function(wrap_pyfunction!(_tell_tasks_apart, m)?)?;
+        m.add_function(wrap_pyfunction!(_before_fork, m)?)?;
+        m.add_function(wrap_pyfunction!(_after_fork, m)?)?;
+
+        vault::register_vault_types(m)?;
         m.add_class::<kv::_KVault>()?;
         m.add_class::<col::_ColumnVault>()?;
         m.add_class::<packer::DataPacker>()?;

@@ -17,6 +17,10 @@ use thiserror::Error;
 pub use core::ColumnInfo;
 use core::{meta, Core};
 
+use crate::common::VaultError;
+#[cfg(feature = "python")]
+use crate::vault::{_Batch, _Vault, begin_batch};
+
 pub type ColResult<T> = Result<T, ColError>;
 #[cfg(feature = "python")]
 type VariableBuffers = (Py<PyBytes>, Py<PyBytes>);
@@ -37,6 +41,17 @@ pub enum ColError {
     ReadOnly,
     #[error("invalid column storage: {0}")]
     Corrupt(String),
+    #[error("{0}")]
+    Vault(VaultError),
+}
+
+impl From<VaultError> for ColError {
+    fn from(error: VaultError) -> Self {
+        match error {
+            VaultError::Sqlite(error) => Self::Sqlite(error),
+            other => Self::Vault(other),
+        }
+    }
 }
 
 #[cfg(feature = "python")]
@@ -47,6 +62,8 @@ impl From<ColError> for PyErr {
             ColError::Bounds => PyIndexError::new_err(error.to_string()),
             ColError::NotFound => PyKeyError::new_err(error.to_string()),
             ColError::ReadOnly => PyPermissionError::new_err(error.to_string()),
+            ColError::Vault(error) => error.into(),
+            ColError::Sqlite(error) => VaultError::Sqlite(error).into(),
             _ => PyRuntimeError::new_err(error.to_string()),
         }
     }
@@ -275,10 +292,49 @@ pub struct _ColumnVault {
 #[pymethods]
 impl _ColumnVault {
     #[new]
-    #[pyo3(signature = (path, read_only=false))]
-    fn new(py: Python<'_>, path: &str, read_only: bool) -> PyResult<Self> {
-        let inner = py.allow_threads(|| ColumnVault::open(path, read_only))?;
+    #[pyo3(signature = (path, read_only=false, vault=None))]
+    fn new(
+        py: Python<'_>,
+        path: &str,
+        read_only: bool,
+        vault: Option<PyRef<'_, _Vault>>,
+    ) -> PyResult<Self> {
+        let given = vault.map(|vault| vault.share()).transpose()?;
+        let inner = py.allow_threads(|| match given {
+            Some((opening, patience)) => {
+                Core::of(opening, patience).map(|core| ColumnVault { core })
+            }
+            None => ColumnVault::open(path, read_only),
+        })?;
         Ok(Self { inner })
+    }
+
+    /// Whether this thread and task have a batch open on the file.
+    fn in_batch(&self) -> PyResult<bool> {
+        Ok(self.inner.core.opening()?.in_batch())
+    }
+
+    /// Begin a batch, or one nested in the open one. `who` names it to those who wait.
+    fn batch(&self, py: Python<'_>, who: String) -> PyResult<_Batch> {
+        let core = &self.inner.core;
+        begin_batch(py, (core.opening()?, core.patience()), who, false)
+    }
+
+    /// Call `action` if the open batch is taken back.
+    fn when_undone(&self, py: Python<'_>, action: Py<PyAny>) -> PyResult<()> {
+        let call = Box::new(move || {
+            Python::with_gil(|py| {
+                if let Err(error) = action.call0(py) {
+                    error.write_unraisable(py, Some(action.bind(py)));
+                }
+            });
+        });
+        Ok(py.allow_threads(|| {
+            self.inner.core.write(|writing| {
+                writing.when_undone(call);
+                Ok(())
+            })
+        })?)
     }
 
     fn create(

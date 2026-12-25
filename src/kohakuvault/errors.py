@@ -22,10 +22,22 @@ class NotFound(KohakuVaultError):
 
 
 class DatabaseBusy(KohakuVaultError):
-    """Database is locked/busy (transient)."""
+    """Somebody else has the file, and did not let go of it in time.
 
-    def __init__(self, message: str = "database is busy/locked"):
+    ``holder`` names the thread or task of this program that has a batch open on it;
+    it is None when it is another program or not known.
+    """
+
+    def __init__(self, message: str = "database is busy/locked", holder: Optional[str] = None):
         super().__init__(message)
+        self.holder = holder
+
+
+class BatchFailed(KohakuVaultError):
+    """The file refused a write, so nothing of the batch was written.
+
+    Raised by each later write of the batch, and by its end.
+    """
 
 
 class InvalidArgument(KohakuVaultError):

@@ -5,6 +5,7 @@
 //!
 //! This module provides a key-value store backed by SQLite with:
 //! - Write-back caching for improved write performance
+//! - One opening per file, shared with every other table of it
 //! - Streaming support for large values via BLOB API
 //! - Flexible key types (bytes or strings)
 //! - Optional header system for encoding type detection
@@ -14,9 +15,8 @@
 pub(crate) mod autopacker;
 #[cfg(feature = "python")]
 mod batch;
-mod cache;
-#[cfg(feature = "python")]
-mod encoding;
+pub(crate) mod cache;
+pub(crate) mod compress;
 pub mod header;
 #[cfg(feature = "python")]
 mod mapping;
@@ -27,17 +27,18 @@ mod ops;
 mod scan;
 #[cfg(feature = "python")]
 mod stream;
+#[cfg(feature = "python")]
+pub(crate) mod values;
 
 pub use header::{EncodingType, Header, HeaderFlags, HEADER_SIZE};
 pub use native::{KVault, KVaultOptions};
 
 #[cfg(feature = "python")]
-pub(crate) use autopacker::AutoPacker;
-
-#[cfg(feature = "python")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "python")]
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
+#[cfg(feature = "python")]
+use std::time::Duration;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
@@ -47,32 +48,34 @@ use pyo3::types::PyBytes;
 use rusqlite::{params, Connection};
 
 #[cfg(feature = "python")]
-use crate::common::read_pool::ReadPool;
+use self::cache::{upsert_sql, Entry, KvCache, Waiting};
 #[cfg(feature = "python")]
-use crate::common::{
-    checkpoint_wal, meta::MetaTable, open_connection, open_readonly_connection, reader_pool,
-    VaultError,
-};
-
+use self::values::Values;
 #[cfg(feature = "python")]
-use self::cache::KvCache;
+use crate::common::meta::{self, MetaTable};
+#[cfg(feature = "python")]
+use crate::common::opening::{Mode, Opening, Sizes, Steps, Wish};
+#[cfg(feature = "python")]
+use crate::common::{checkpoint_wal, CacheError, VaultError};
+#[cfg(feature = "python")]
+use crate::vault::{_Vault, opening_for};
 
 /// Main KVault struct exposed to Python.
 /// Provides a dict-like interface for key-value storage.
 #[cfg(feature = "python")]
 #[pyclass]
 pub struct _KVault {
-    pub(crate) conn: parking_lot::Mutex<Option<Connection>>,
+    pub(crate) slot: parking_lot::Mutex<Option<Arc<Opening>>>,
+    /// Rows are admitted to the cache under its read half, never while waiting for the
+    /// writer connection.
     pub(crate) mutation_gate: RwLock<()>,
     pub(crate) closed: AtomicBool,
-    pub(crate) readers: Option<ReadPool>,
     pub(crate) read_only: bool,
     pub(crate) table: String,
-    pub(crate) cache: Mutex<Option<KvCache>>,
+    pub(crate) waiting: Arc<Waiting>,
     pub(crate) chunk_size: usize,
-    pub(crate) cache_locked: Arc<AtomicBool>, // For lock_cache()
-    pub(crate) use_headers: AtomicBool,       // Enable header format for new writes
-    pub(crate) auto_packer: Mutex<Option<AutoPacker>>, // Auto-packing for arbitrary objects
+    pub(crate) values: Values,
+    pub(crate) patience: Duration,
 }
 
 // Python-exposed methods (single #[pymethods] block required by PyO3)
@@ -89,8 +92,10 @@ impl _KVault {
     /// * `page_size` - SQLite page size (default 32KB)
     /// * `mmap_size` - Memory-mapped I/O size (default 256MB)
     /// * `cache_kb` - SQLite cache size in KB (default 100MB)
+    /// * `compress` - Whether new values are compressed (default: what the table says)
+    /// * `vault` - The opening to be a table of, in place of the one `path` leads to
     #[new]
-    #[pyo3(signature = (path, table="kv", chunk_size=1<<20, enable_wal=true, page_size=32768, mmap_size=268_435_456, cache_kb=100_000, read_only=false, reader_cache_kb=8192, reader_idle_limit=8))]
+    #[pyo3(signature = (path, table="kv", chunk_size=1<<20, enable_wal=true, page_size=32768, mmap_size=268_435_456, cache_kb=100_000, read_only=false, reader_cache_kb=8192, reader_idle_limit=8, compress=None, vault=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         _py: Python<'_>,
@@ -104,64 +109,46 @@ impl _KVault {
         read_only: bool,
         reader_cache_kb: i64,
         reader_idle_limit: usize,
+        compress: Option<bool>,
+        vault: Option<PyRef<'_, _Vault>>,
     ) -> PyResult<Self> {
         if reader_cache_kb <= 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "reader_cache_kb must be positive",
             ));
         }
+        let given = vault.map(|vault| vault.share()).transpose()?;
+        let wish = Wish {
+            mode: match (read_only, enable_wal) {
+                (true, _) => Mode::Read,
+                (false, true) => Mode::Write,
+                (false, false) => Mode::WriteNoWal,
+            },
+            page_size,
+            make_folders: true,
+            sizes: Sizes {
+                cache_kb,
+                mmap_size,
+                reader_cache_kb,
+                reader_mmap_size: mmap_size,
+                reader_idle_limit,
+            },
+        };
         _py.allow_threads(|| {
-            let conn = if read_only {
-                open_readonly_connection(path, mmap_size, cache_kb)?
-            } else {
-                open_connection(path, enable_wal, page_size, mmap_size, cache_kb)?
-            };
-
-            // Reader opens must not create tables or register storage features.
-            if !read_only {
-                MetaTable::ensure_table(&conn).map_err(VaultError::from)?;
-
-                // Create schema - minimal design with key as primary key
-                conn.execute_batch(&format!(
-                    "
-            CREATE TABLE IF NOT EXISTS {t} (
-                key   BLOB PRIMARY KEY NOT NULL,
-                value BLOB NOT NULL
-            );
-            ",
-                    t = rusqlite::types::ValueRef::from(table)
-                        .as_str()
-                        .unwrap_or("kv") // defensive
-                ))
-                .map_err(VaultError::from)?;
-            } else {
-                conn.prepare(&format!("SELECT key, value FROM {} LIMIT 0", table))
-                    .map_err(VaultError::from)?;
-            }
-
-            // Check if header feature is registered (indicates this DB has been used with headers)
-            let _headers_supported = MetaTable::has_feature(
-                &conn,
-                crate::common::meta::KV_FEATURES_KEY,
-                crate::common::meta::KV_FEATURE_HEADERS,
-            )
-            .unwrap_or(false);
-            // Note: Always start with headers disabled for backward compat
-            // User must explicitly enable if needed
-
+            let (opening, patience) = opening_for(path, given, wish)?;
+            let compressed = Self::prepare_table(&opening, patience, table, compress)?;
+            let waiting = Arc::new(Waiting::new(table));
+            opening.add_kv(&waiting);
             Ok(Self {
-                conn: parking_lot::Mutex::new(Some(conn)),
+                read_only: opening.is_read_only(),
+                slot: parking_lot::Mutex::new(Some(opening)),
                 mutation_gate: RwLock::new(()),
                 closed: AtomicBool::new(false),
-                readers: reader_pool(path)
-                    .map(|pool| pool.configured(reader_cache_kb, mmap_size, reader_idle_limit)),
-                read_only,
                 table: table.to_string(),
-                cache: Mutex::new(None),
+                waiting,
                 chunk_size,
-                cache_locked: Arc::new(AtomicBool::new(false)),
-                use_headers: AtomicBool::new(true), // DEFAULT: headers enabled for auto-packing
-                auto_packer: Mutex::new(Some(AutoPacker::new(true))), // DEFAULT: auto-pack enabled
+                values: Values::new(compressed),
+                patience,
             })
         })
     }
@@ -177,33 +164,23 @@ impl _KVault {
     /// Note: Existing values without headers are still readable (backward compatible)
     fn enable_headers(&self, py: Python<'_>) -> PyResult<()> {
         self.check_stream_reentry()?;
-        py.allow_threads(|| {
-            self.use_headers.store(true, Ordering::Relaxed);
-            if self.read_only {
-                return Ok(());
-            }
-
-            // Register feature in meta table
-            let conn = self.connection()?;
-            MetaTable::register_feature(
-                &conn,
-                crate::common::meta::KV_FEATURES_KEY,
-                crate::common::meta::KV_FEATURE_HEADERS,
-            )
-            .map_err(VaultError::from)?;
-
-            Ok(())
-        })
+        self.values.set_headers(true);
+        Ok(py.allow_threads(|| self.register_feature(meta::KV_FEATURE_HEADERS))?)
     }
 
     /// Disable header format (return to raw bytes mode)
     fn disable_headers(&self) {
-        self.use_headers.store(false, Ordering::Relaxed);
+        self.values.set_headers(false);
     }
 
     /// Check if headers are enabled
     fn headers_enabled(&self) -> bool {
-        self.use_headers.load(Ordering::Relaxed)
+        self.values.has_headers()
+    }
+
+    /// Whether new values are compressed
+    fn compresses(&self) -> bool {
+        self.values.compresses()
     }
 
     /// Enable auto-packing (allows arbitrary Python objects)
@@ -217,39 +194,18 @@ impl _KVault {
     #[pyo3(signature = (use_pickle=true))]
     fn enable_auto_pack(&self, py: Python<'_>, use_pickle: bool) -> PyResult<()> {
         self.check_stream_reentry()?;
-        let mut guard = self.auto_packer.lock().unwrap();
-        *guard = Some(AutoPacker::new(use_pickle));
-
-        // Also enable headers (required for auto-pack)
-        self.use_headers.store(true, Ordering::Relaxed);
-
-        drop(guard);
-        py.allow_threads(|| {
-            if self.read_only {
-                return Ok(());
-            }
-            // Register features in meta table
-            let conn = self.connection()?;
-            MetaTable::register_feature(
-                &conn,
-                crate::common::meta::KV_FEATURES_KEY,
-                crate::common::meta::KV_FEATURE_AUTO_PACK,
-            )
-            .map_err(VaultError::from)?;
-
-            Ok(())
-        })
+        self.values.enable_auto_pack(use_pickle);
+        Ok(py.allow_threads(|| self.register_feature(meta::KV_FEATURE_AUTO_PACK))?)
     }
 
     /// Disable auto-packing (return to bytes-only mode)
     fn disable_auto_pack(&self) {
-        let mut guard = self.auto_packer.lock().unwrap();
-        *guard = None;
+        self.values.disable_auto_pack();
     }
 
     /// Check if auto-packing is enabled
     fn auto_pack_enabled(&self) -> bool {
-        self.auto_packer.lock().unwrap().is_some()
+        self.values.packer().is_some()
     }
 
     /// Enable write-back cache (bytes-bounded). Flush when threshold reached.
@@ -259,61 +215,70 @@ impl _KVault {
     /// * `cap_bytes` - Maximum cache size in bytes (default 64MB)
     /// * `flush_threshold` - Auto-flush trigger point (default 16MB)
     /// * `_flush_interval` - Ignored (handled by Python daemon thread)
-    #[pyo3(signature = (cap_bytes=64<<20, flush_threshold=16<<20, _flush_interval=None))]
+    /// * `deletions` - Whether deletions wait as well
+    /// * `together` - Flush in one commit with the other tables that have this set
+    #[pyo3(signature = (cap_bytes=64<<20, flush_threshold=16<<20, _flush_interval=None, deletions=false, together=false))]
     fn enable_cache(
         &self,
         py: Python<'_>,
         cap_bytes: usize,
         flush_threshold: usize,
         _flush_interval: Option<f64>,
+        deletions: bool,
+        together: bool,
     ) -> PyResult<()> {
         self.ensure_writable()?;
         if cap_bytes == 0 || flush_threshold == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err("cache sizes must be positive"));
         }
-        Ok(py.allow_threads(|| -> Result<(), VaultError> {
-            let _mutation = self.mutation_gate.write().unwrap();
-            self.ensure_open()?;
-            let conn = self.connection()?;
-            {
-                let guard = self.cache.lock().unwrap();
-                if self.cache_locked.load(Ordering::Relaxed)
-                    && guard.as_ref().is_some_and(|cache| !cache.is_empty())
-                {
-                    return Err(VaultError::Cache("cannot reset a locked nonempty cache".into()));
-                }
-            }
-            self.flush_cache_locked(&conn)?;
-            *self.cache.lock().unwrap() =
-                Some(KvCache::new(cap_bytes, flush_threshold.min(cap_bytes)));
-            Ok(())
+        Ok(py.allow_threads(|| {
+            self.with_nothing_waiting("cannot reset a locked nonempty cache", |cache| {
+                let mut new = KvCache::new(cap_bytes, flush_threshold.min(cap_bytes));
+                new.deletions = deletions;
+                *cache = Some(new);
+                self.waiting.together.store(together, Ordering::Relaxed);
+            })
         })?)
     }
 
     /// Stop mutation admission only after a successful final flush.
-    fn finish_close(&self, py: Python<'_>) -> PyResult<()> {
+    ///
+    /// With `discard` the waiting rows are let go and nothing is written any more.
+    #[pyo3(signature = (discard=false))]
+    fn finish_close(&self, py: Python<'_>, discard: bool) -> PyResult<()> {
         self.check_stream_reentry()?;
         Ok(py.allow_threads(|| -> Result<(), VaultError> {
-            let _mutation = self.mutation_gate.write().unwrap();
             if self.closed.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let mut slot = self.conn.lock();
-            let conn = slot
+            if self
+                .slot
+                .lock()
                 .as_ref()
-                .ok_or_else(|| VaultError::Py("KVault is closed".into()))?;
-            if self.cache_locked.load(Ordering::Relaxed) {
-                return Err(VaultError::Cache("cannot close while cache is locked".into()));
+                .is_some_and(|opening| !opening.is_ours())
+            {
+                // A copy made by a fork: what waits here belongs to the other process.
+                self.closed.store(true, Ordering::Release);
+                self.slot.lock().take();
+                return Ok(());
             }
-            self.flush_cache_locked(conn)?;
-            if !self.read_only {
-                let _ = checkpoint_wal(conn);
+            let close = |cache: &mut Option<KvCache>| {
+                *cache = None;
+                self.closed.store(true, Ordering::Release);
+            };
+            if discard {
+                let _mutation = self.mutation_gate.write().unwrap();
+                close(&mut self.waiting.cache.lock().unwrap());
+            } else {
+                if self.waiting.is_locked() {
+                    return Err(VaultError::Cache("cannot close while cache is locked".into()));
+                }
+                self.with_nothing_waiting("cannot flush a locked nonempty cache", close)?;
             }
-            self.closed.store(true, Ordering::Release);
-            if let Some(readers) = &self.readers {
-                readers.close();
+            let opening = self.slot.lock().take();
+            if let Some(opening) = opening.filter(|_| discard) {
+                opening.skip_checkpoint();
             }
-            slot.take();
             Ok(())
         })?)
     }
@@ -321,27 +286,21 @@ impl _KVault {
     /// Disable cache (auto-flushes first).
     fn disable_cache(&self, py: Python<'_>) -> PyResult<()> {
         self.check_stream_reentry()?;
-        py.allow_threads(|| -> PyResult<()> {
-            let _mutation = self.mutation_gate.write().unwrap();
+        Ok(py.allow_threads(|| -> Result<(), VaultError> {
             self.ensure_open()?;
-            let conn = self.connection()?;
-            if self.cache.lock().unwrap().is_none() {
+            if !self.waiting.is_enabled() {
                 return Ok(());
             }
-            if self.cache_locked.load(Ordering::Relaxed) {
-                return Err(VaultError::Cache(
-                    "cannot disable cache while flushing is locked".into(),
-                )
-                .into());
+            let locked = "cannot disable cache while flushing is locked";
+            if self.waiting.is_locked() {
+                return Err(VaultError::Cache(locked.into()));
             }
-            self.flush_cache_locked(&conn)?;
-            *self.cache.lock().unwrap() = None;
-            Ok(())
-        })
+            self.with_nothing_waiting(locked, |cache| *cache = None)
+        })?)
     }
 
     /// Flush write-back cache (if enabled) in a single transaction.
-    /// Respects cache_locked flag - won't flush if locked.
+    /// Respects the cache lock - won't flush if locked.
     ///
     /// # Returns
     /// Number of entries flushed
@@ -350,39 +309,41 @@ impl _KVault {
             .map_err(Into::into)
     }
 
+    /// Keys whose row or deletion waits for its commit.
+    fn waiting_keys(&self, py: Python<'_>) -> Vec<Py<PyBytes>> {
+        let keys = py.allow_threads(|| {
+            let cache = self.waiting.cache.lock().unwrap();
+            cache.as_ref().map(KvCache::keys).unwrap_or_default()
+        });
+        keys.iter()
+            .map(|key| PyBytes::new(py, key).unbind())
+            .collect()
+    }
+
     /// Vacuum & optimize (blocks writer).
     fn optimize(&self, _py: Python<'_>) -> PyResult<()> {
         self.ensure_writable()?;
-        _py.allow_threads(|| {
-            let conn = self.connection()?;
-            conn.execute_batch("PRAGMA optimize; VACUUM;")
-                .map_err(VaultError::from)?;
-            Ok(())
-        })
+        Ok(_py.allow_threads(|| {
+            self.opening()?.outside_batches(self.patience, |conn| {
+                Ok(conn.execute_batch("PRAGMA optimize; VACUUM;")?)
+            })
+        })?)
     }
 
     /// Get number of keys in the store.
     fn len(&self, py: Python<'_>) -> PyResult<i64> {
-        Ok(py.allow_threads(|| {
-            let pending: Vec<Vec<u8>> = self
-                .cache
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(KvCache::keys)
-                .unwrap_or_default();
-            self.with_reader(|conn| {
-                let mut count: i64 =
-                    conn.query_row(&format!("SELECT COUNT(*) FROM {}", self.table), [], |row| {
-                        row.get(0)
-                    })?;
+        Ok(py.allow_threads(|| -> Result<i64, VaultError> {
+            self.ensure_open()?;
+            let opening = self.opening()?;
+            let waiting = self.waiting_page(&opening, None, None, None).map;
+            opening.read(self.patience, true, |conn| {
+                let sql = format!("SELECT COUNT(*) FROM {}", self.table);
+                let mut count: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
                 let sql = format!("SELECT EXISTS(SELECT 1 FROM {} WHERE key = ?1)", self.table);
                 let mut statement = conn.prepare_cached(&sql)?;
-                for key in pending {
+                for (key, entry) in waiting {
                     let exists: bool = statement.query_row([key], |row| row.get(0))?;
-                    if !exists {
-                        count += 1;
-                    }
+                    count += i64::from(entry.is_some()) - i64::from(exists);
                 }
                 Ok(count)
             })
@@ -392,11 +353,8 @@ impl _KVault {
     /// Native diagnostic snapshot: pending entries, in-flight entries, total payload bytes.
     fn cache_stats(&self, py: Python<'_>) -> (usize, usize, usize) {
         py.allow_threads(|| {
-            self.cache
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map_or((0, 0, 0), KvCache::stats)
+            let cache = self.waiting.cache.lock().unwrap();
+            cache.as_ref().map_or((0, 0, 0), KvCache::stats)
         })
     }
 
@@ -405,8 +363,8 @@ impl _KVault {
         self.check_stream_reentry()?;
         py.allow_threads(|| {
             // Serialize with batch publication; an already active batch may finish.
-            let _guard = self.cache.lock().unwrap();
-            self.cache_locked.store(locked, Ordering::Relaxed);
+            let _guard = self.waiting.cache.lock().unwrap();
+            self.waiting.locked.store(locked, Ordering::Relaxed);
         });
         Ok(())
     }
@@ -418,10 +376,10 @@ impl _KVault {
     /// Success indicator (0 on success)
     fn checkpoint_wal(&self, py: Python<'_>) -> PyResult<i64> {
         self.check_stream_reentry()?;
-        py.allow_threads(|| {
-            let conn = self.connection()?;
-            checkpoint_wal(&conn).map_err(|e| e.into())
-        })
+        Ok(py.allow_threads(|| {
+            self.opening()?
+                .outside_batches(self.patience, checkpoint_wal)
+        })?)
     }
 
     // ===== Core Operations =====
@@ -469,7 +427,8 @@ impl _KVault {
 
     fn reader_pool_stats(&self, py: Python<'_>) -> PyResult<(usize, i64)> {
         self.ensure_open()?;
-        Ok(py.allow_threads(|| self.readers.as_ref().map_or((0, 0), ReadPool::stats)))
+        let opening = self.opening()?;
+        Ok(py.allow_threads(|| opening.reader_stats()))
     }
 
     fn get(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<PyObject> {
@@ -506,6 +465,20 @@ impl _KVault {
         self.scan_items_page(py, prefix, limit, after)
     }
 
+    /// Like `scan_items`, but a value that cannot be read is given to `on_unreadable`
+    /// with its key and left out. Also returns the key to go on after, if any.
+    #[pyo3(signature = (on_unreadable, prefix=None, limit=None, after=None))]
+    fn scan_readable(
+        &self,
+        py: Python<'_>,
+        on_unreadable: &Bound<'_, PyAny>,
+        prefix: Option<&Bound<'_, PyAny>>,
+        limit: Option<usize>,
+        after: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<scan::ReadablePage> {
+        self.scan_readable_page(py, on_unreadable, prefix, limit, after)
+    }
+
     // ===== Streaming Operations =====
 
     #[pyo3(signature = (key, reader, size, chunk_size=None))]
@@ -536,11 +509,65 @@ impl _KVault {
 // Helper methods (not exposed to Python)
 #[cfg(feature = "python")]
 impl _KVault {
-    pub(crate) fn connection(
-        &self,
-    ) -> Result<parking_lot::MappedMutexGuard<'_, Connection>, VaultError> {
-        parking_lot::MutexGuard::try_map(self.conn.lock(), |slot| slot.as_mut())
-            .map_err(|_| VaultError::Py("KVault is closed".into()))
+    /// Create the table if it is missing, and tell whether it compresses its values.
+    fn prepare_table(
+        opening: &Opening,
+        patience: Duration,
+        table: &str,
+        compress: Option<bool>,
+    ) -> Result<bool, VaultError> {
+        let (exists, marked) = opening.peek(patience, |conn| {
+            let exists = MetaTable::has_tables(conn, &[table, meta::META_TABLE])?;
+            Ok((exists, MetaTable::mark(conn, meta::COMPRESS_MARK, table)?.is_some()))
+        })?;
+        if opening.is_read_only() {
+            opening.read(patience, false, |conn| {
+                conn.prepare(&format!("SELECT key, value FROM {table} LIMIT 0"))?;
+                Ok::<_, VaultError>(())
+            })?;
+            return Ok(marked);
+        }
+        let compress = compress.unwrap_or(marked);
+        if !exists || compress != marked {
+            opening.write(patience, Steps::Several, |writing| -> Result<(), VaultError> {
+                writing.make(meta::META_SQL.to_string())?;
+                writing.make(format!(
+                    "CREATE TABLE IF NOT EXISTS {table} (
+                        key   BLOB PRIMARY KEY NOT NULL,
+                        value BLOB NOT NULL
+                    );"
+                ))?;
+                if compress != marked {
+                    let value = compress.then_some("zlib");
+                    writing.make(MetaTable::mark_sql(meta::COMPRESS_MARK, table, value))?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(compress)
+    }
+
+    fn register_feature(&self, feature: &str) -> Result<(), VaultError> {
+        if self.read_only {
+            return Ok(());
+        }
+        let opening = self.opening()?;
+        let known = opening.peek(self.patience, |conn| {
+            Ok(MetaTable::has_feature(conn, meta::KV_FEATURES_KEY, feature)?)
+        })?;
+        if known {
+            return Ok(());
+        }
+        opening.write(self.patience, Steps::Several, |conn| {
+            Ok(MetaTable::register_feature(conn, meta::KV_FEATURES_KEY, feature)?)
+        })
+    }
+
+    pub(crate) fn opening(&self) -> Result<Arc<Opening>, VaultError> {
+        let opening = self.slot.lock().clone();
+        let opening = opening.ok_or_else(|| VaultError::Py("KVault is closed".into()))?;
+        opening.check_process()?;
+        Ok(opening)
     }
 
     pub(crate) fn ensure_open(&self) -> Result<(), VaultError> {
@@ -559,128 +586,166 @@ impl _KVault {
         Ok(())
     }
 
+    /// Read with one statement.
     pub(crate) fn with_point_reader<T>(
         &self,
         operation: impl FnOnce(&Connection) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
         self.ensure_open()?;
-        if let Some(readers) = &self.readers {
-            readers.query(operation)
-        } else {
-            let conn = self.connection()?;
-            operation(&conn)
-        }
+        self.opening()?.read(self.patience, false, operation)
     }
 
+    /// Read with several statements that see one state.
     pub(crate) fn with_reader<T>(
         &self,
         operation: impl FnOnce(&Connection) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
         self.ensure_open()?;
-        if let Some(readers) = &self.readers {
-            readers.read(operation)
-        } else {
-            let conn = self.connection()?;
-            let tx = conn.unchecked_transaction()?;
-            let result = operation(&tx);
-            tx.rollback()?;
-            result
+        self.opening()?.read(self.patience, true, operation)
+    }
+
+    /// What waits for `key`, as this thread is to see it: its own batch comes later.
+    pub(crate) fn waiting_entry(&self, opening: &Opening, key: &[u8]) -> Option<Entry> {
+        let entry = {
+            let cache = self.waiting.cache.lock().unwrap();
+            cache.as_ref().and_then(|cache| cache.look(key))?
+        };
+        if opening.in_batch() && opening.is_overwritten(&self.waiting, key, &entry) {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// Like [`Self::waiting_entry`] for the keys of a page.
+    pub(crate) fn waiting_page(
+        &self,
+        opening: &Opening,
+        prefix: Option<&[u8]>,
+        after: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> cache::Page {
+        let mut page = {
+            let cache = self.waiting.cache.lock().unwrap();
+            match cache.as_ref() {
+                Some(cache) => cache.page(prefix, after, limit),
+                None => cache::Page { map: Default::default(), complete_to: None },
+            }
+        };
+        if !page.map.is_empty() && opening.in_batch() {
+            page.map
+                .retain(|key, entry| !opening.is_overwritten(&self.waiting, key, entry));
+        }
+        page
+    }
+
+    /// Let a value or a deletion wait in memory. `false` when it has to be written now.
+    pub(crate) fn let_wait(
+        &self,
+        opening: &Opening,
+        key: &[u8],
+        entry: Entry,
+    ) -> Result<bool, VaultError> {
+        if opening.in_batch() {
+            return Ok(false);
+        }
+        // Retry cache admission if another writer fills it during a flush.
+        loop {
+            let mutation = self.mutation_gate.read().unwrap();
+            self.ensure_open()?;
+            let mut guard = self.waiting.cache.lock().unwrap();
+            let Some(cache) = guard.as_mut() else {
+                return Ok(false);
+            };
+            if entry.is_none() && !cache.deletions {
+                return Ok(false);
+            }
+            let admitted = cache.admit(key, entry.clone());
+            let flush = cache.should_flush();
+            drop(guard);
+            drop(mutation);
+            match admitted {
+                Ok(()) if flush => {
+                    self.flush_at_threshold(opening)?;
+                    return Ok(true);
+                }
+                Ok(()) => return Ok(true),
+                Err(CacheError::ValueTooLarge) => return Ok(false),
+                Err(CacheError::NeedFlush) => {
+                    if self.waiting.is_locked() {
+                        return Err(VaultError::Cache(
+                            "cache is full while flushing is locked".into(),
+                        ));
+                    }
+                    self.flush_cache_native()?;
+                }
+            }
         }
     }
 
-    pub(crate) fn remove_pending(&self, key: &[u8]) {
-        if let Some(cache) = self.cache.lock().unwrap().as_mut() {
-            cache.remove(key);
+    /// Flush because enough waits. During a batch of somebody else there is still room.
+    pub(crate) fn flush_at_threshold(&self, opening: &Opening) -> Result<(), VaultError> {
+        if !opening.has_batch_elsewhere() {
+            self.flush_cache_native()?;
         }
+        Ok(())
     }
 
     /// Write directly to database (bypass cache).
-    pub(crate) fn write_direct(&self, k: &[u8], v: &[u8]) -> PyResult<()> {
-        let sql = format!(
-            "
-            INSERT INTO {t}(key, value)
-            VALUES (?1, ?2)
-            ON CONFLICT(key)
-            DO UPDATE SET
-                value = excluded.value
-            ",
-            t = self.table
-        );
+    pub(crate) fn write_direct(&self, opening: &Opening, k: &[u8], v: &[u8]) -> PyResult<()> {
         self.ensure_writable()?;
-        let _mutation = self.mutation_gate.write().unwrap();
-        self.ensure_open()?;
-        if self.cache_locked.load(Ordering::Relaxed) && self.cache.lock().unwrap().is_some() {
+        // A batch puts the waiting row back when it is taken back.
+        if !opening.in_batch() && self.waiting.is_locked() && self.waiting.is_enabled() {
             return Err(
                 VaultError::Cache("direct write prohibited while cache is locked".into()).into()
             );
         }
-        let conn = self.connection()?;
-        conn.prepare_cached(&sql)
-            .map_err(VaultError::from)?
-            .execute(params![k, v])
-            .map_err(VaultError::from)?;
-        self.remove_pending(k);
+        opening.write(self.patience, Steps::One, |writing| -> Result<(), VaultError> {
+            writing
+                .prepare_cached(&upsert_sql(&self.table))?
+                .execute(params![k, v])?;
+            writing.wrote(&self.waiting, k);
+            Ok(())
+        })?;
         Ok(())
     }
-}
 
-#[cfg(feature = "python")]
-impl _KVault {
     pub(crate) fn flush_cache_native(&self) -> Result<usize, VaultError> {
         self.ensure_open()?;
-        // Check if cache is locked (for lock_cache() context manager)
-        if self.cache_locked.load(Ordering::Relaxed) {
-            return Ok(0); // Skip flush if locked
+        if self.waiting.is_locked() {
+            return Ok(0);
         }
-
-        let conn = self.connection()?;
-        self.ensure_open()?;
-        self.flush_cache_batch(&conn, false)
+        let opening = self.opening()?;
+        if !self.waiting.together.load(Ordering::Relaxed) {
+            return opening.flush(self.patience, std::slice::from_ref(&self.waiting), false);
+        }
+        let mut kvs = opening.kvs();
+        kvs.retain(|kv| kv.together.load(Ordering::Relaxed));
+        opening.flush(self.patience, &kvs, false)
     }
 
-    // Lifecycle callers must never interpret a locked, skipped batch as committed.
-    pub(crate) fn flush_cache_locked(&self, conn: &Connection) -> Result<usize, VaultError> {
-        self.flush_cache_batch(conn, true)
-    }
-
-    // Hold the writer connection, never the cache mutex, through SQL and recovery.
-    fn flush_cache_batch(&self, conn: &Connection, required: bool) -> Result<usize, VaultError> {
-        let batch = {
-            let mut guard = self.cache.lock().unwrap();
-            if self.cache_locked.load(Ordering::Relaxed) {
-                if required && guard.as_ref().is_some_and(|cache| !cache.is_empty()) {
-                    return Err(VaultError::Cache("cannot flush a locked nonempty cache".into()));
+    /// Flush what waits here and call `then` while nothing is admitted.
+    ///
+    /// `locked` is the error when rows wait and flushing is locked.
+    fn with_nothing_waiting<T>(
+        &self,
+        locked: &str,
+        then: impl FnOnce(&mut Option<KvCache>) -> T,
+    ) -> Result<T, VaultError> {
+        loop {
+            {
+                let _mutation = self.mutation_gate.write().unwrap();
+                self.ensure_open()?;
+                let mut cache = self.waiting.cache.lock().unwrap();
+                if cache.as_ref().is_none_or(KvCache::is_empty) {
+                    return Ok(then(&mut cache));
                 }
-                return Ok(0);
+                if self.waiting.is_locked() {
+                    return Err(VaultError::Cache(locked.into()));
+                }
             }
-            let Some(batch) = guard.as_mut().and_then(KvCache::begin_flush) else {
-                return Ok(0);
-            };
-            batch
-        };
-        let result = (|| -> Result<usize, VaultError> {
-            let sql = format!(
-                "INSERT INTO {}(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                self.table
-            );
-            let tx = conn.unchecked_transaction()?;
-            let mut stmt = tx.prepare_cached(&sql)?;
-            for (key, value) in &batch.map {
-                stmt.execute(params![key, value.as_slice()])?;
-            }
-            drop(stmt);
-            tx.commit()?;
-            Ok(batch.map.len())
-        })();
-        // SQL has committed or rolled back before readers stop seeing the batch.
-        drop(batch);
-        let retired = self
-            .cache
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(|cache| cache.finish_flush(result.is_ok()));
-        drop(retired);
-        result
+            // Not under the gate: a batch that has the connection may have to pass it.
+            self.opening()?
+                .flush(self.patience, std::slice::from_ref(&self.waiting), true)?;
+        }
     }
 }

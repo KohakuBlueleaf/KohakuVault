@@ -1,6 +1,6 @@
 //! Contiguous fixed-width append, range reads, and indexed gathers.
 
-use rusqlite::{params, Connection, DatabaseName, Transaction};
+use rusqlite::{params, Connection, DatabaseName};
 
 use super::chunks;
 use super::core::{new_length, range_count, Meta};
@@ -13,7 +13,7 @@ fn rows_per_block(meta: &Meta) -> ColResult<usize> {
     Ok((meta.block_bytes / meta.elem_size).max(1))
 }
 
-pub(crate) fn append(tx: &Transaction<'_>, meta: &Meta, input: &[u8]) -> ColResult<()> {
+pub(crate) fn append(tx: &Connection, meta: &Meta, input: &[u8]) -> ColResult<()> {
     let block_rows = rows_per_block(meta)?;
     if !input.len().is_multiple_of(meta.elem_size) {
         return Err(ColError::Invalid("buffer is not aligned to the column element size".into()));
@@ -99,12 +99,7 @@ pub(crate) fn read(
     Ok(output)
 }
 
-pub(crate) fn overwrite(
-    tx: &Transaction<'_>,
-    meta: &Meta,
-    start: usize,
-    input: &[u8],
-) -> ColResult<()> {
+pub(crate) fn overwrite(tx: &Connection, meta: &Meta, start: usize, input: &[u8]) -> ColResult<()> {
     let block_rows = rows_per_block(meta)?;
     if !input.len().is_multiple_of(meta.elem_size) {
         return Err(ColError::Invalid("replacement is not element aligned".into()));

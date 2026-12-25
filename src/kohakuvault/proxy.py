@@ -9,7 +9,7 @@ from itertools import chain, islice
 from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Optional, Union
+from typing import Any, BinaryIO, Callable, Iterator, Optional, Union
 
 import kohakuvault.errors as E
 from kohakuvault._kvault import _KVault  # compiled PyO3 class
@@ -115,6 +115,11 @@ def _file_size_of(f: BinaryIO) -> Optional[int]:
         return None
 
 
+def _is_transient(error: Exception) -> bool:
+    """Whether trying again can help; a batch of this program was waited for already."""
+    return isinstance(error, E.DatabaseBusy) and error.holder is None
+
+
 def _with_retries(
     call, *, attempts: int, backoff_base: float, key_for_error: Optional[bytes] = None
 ):
@@ -127,10 +132,12 @@ def _with_retries(
         except Exception as ex:
             mapped = E.map_exception(ex, key=key_for_error)
             last_exc = mapped
-            if isinstance(mapped, E.DatabaseBusy) and i < attempts - 1:
+            if _is_transient(mapped) and i < attempts - 1:
                 time.sleep(delay)
                 delay *= 2.0
                 continue
+            if mapped is ex:
+                raise
             raise mapped
     # Should not reach here, but in case:
     if last_exc:
@@ -204,6 +211,12 @@ class KVault(Mapping):
         SQLite cache budget per pooled reader. Readers inherit mmap_size.
     reader_idle_limit : int, default=8
         Maximum idle readers retained, not an active-reader concurrency limit.
+    compress : bool | None, default=None
+        Whether new values are stored compressed. None keeps what the table says;
+        a new table does not compress. Releases before 1.4 cannot read such values.
+
+    All tables of one file that a process has open share one opening of it, see
+    ``Vault``; where they ask for different memory sizes the largest counts.
     """
 
     def __init__(
@@ -221,6 +234,8 @@ class KVault(Mapping):
         read_only: bool = False,
         reader_cache_kb: int = 8192,
         reader_idle_limit: int = 8,
+        compress: Optional[bool] = None,
+        _vault=None,
     ):
         self._chunk = _stream_size(chunk_size, "chunk_size", positive=True)
         self._retries = int(retries)
@@ -255,11 +270,24 @@ class KVault(Mapping):
                 read_only=read_only,
                 reader_cache_kb=reader_cache_kb,
                 reader_idle_limit=reader_idle_limit,
+                compress=compress,
+                vault=None if _vault is None else _vault._native,
             )
         except Exception as ex:
             raise E.map_exception(ex)
 
         self._path = db_path
+        if _vault is not None:
+            self._read_only = _vault._read_only
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def compress(self) -> bool:
+        """Whether new values are stored compressed."""
+        return self._native().compresses()
 
     def __repr__(self) -> str:
         """Return string representation."""
@@ -293,7 +321,9 @@ class KVault(Mapping):
     def _retry_error(self, error, method, args, key=None):
         """Allocate retry machinery only on an actual transient failure."""
         mapped = E.map_exception(error, key=key)
-        if not isinstance(mapped, E.DatabaseBusy) or self._retries <= 1:
+        if not _is_transient(mapped) or self._retries <= 1:
+            if mapped is error:
+                raise error
             raise mapped from error
         time.sleep(self._backoff)
         return _with_retries(
@@ -303,16 +333,18 @@ class KVault(Mapping):
             key_for_error=key,
         )
 
-    def close(self) -> None:
+    def close(self, discard: bool = False) -> None:
         """Flush and close, rejecting active cache contexts and concurrent closes.
 
         A failed final flush leaves the handle open and close may be retried.
         Native mutation admission fences writes against the final flush.
+        With ``discard`` what waits is given up and nothing more is written, for a
+        drive that is gone.
         """
         with self._lifecycle_lock:
             if self._closed:
                 return
-            if self._cache_lock_depth or self._cache_lock_transition:
+            if (self._cache_lock_depth or self._cache_lock_transition) and not discard:
                 raise E.DatabaseBusy("Cannot close KVault while cache is locked")
             if self._closing:
                 raise RuntimeError("KVault close is already in progress")
@@ -327,7 +359,7 @@ class KVault(Mapping):
                     inner.set_cache_locked(False)
                     with self._lifecycle_lock:
                         self._cache_unlock_pending = False
-                inner.finish_close()
+                inner.finish_close(discard)
             except Exception as ex:
                 raise E.map_exception(ex) from ex
             with self._lifecycle_lock:
@@ -466,10 +498,47 @@ class KVault(Mapping):
         limit: int | None = None,
         *,
         batch_size: int = 128,
+        on_unreadable: Optional[Callable[[bytes, E.KohakuVaultError], None]] = None,
     ) -> Iterator[tuple[bytes, Any]]:
-        """Read key/value batches without an extra query for each key."""
-        for page in self._pages(prefix, limit, batch_size, items=True):
+        """Read key/value batches without an extra query for each key.
+
+        A value that cannot be read ends the iteration with its error. With
+        ``on_unreadable`` that function gets its key and the error instead, and the
+        iteration goes on without it.
+        """
+        if on_unreadable is None:
+            pages = self._pages(prefix, limit, batch_size, items=True)
+        else:
+            pages = self._readable_pages(prefix, limit, batch_size, on_unreadable)
+        for page in pages:
             yield from page
+
+    def _readable_pages(self, prefix, limit, batch_size, on_unreadable):
+        """Pages of values that can be read, with the others told to `on_unreadable`."""
+        batch_size = operator.index(batch_size)
+        limit = None if limit is None else operator.index(limit)
+        if batch_size <= 0 or (limit is not None and limit < 0):
+            raise ValueError("batch_size must be positive, and limit nonnegative or None")
+        prefix = _to_bytes_key(prefix) if prefix is not None else None
+        after = None
+        while limit is None or limit > 0:
+            native, unreadable = self._native(), []
+            size = batch_size if limit is None else min(batch_size, limit)
+
+            def read():
+                unreadable.clear()
+                return native.scan_readable(
+                    lambda key, error: unreadable.append((key, error)), prefix, size, after
+                )
+
+            page, after = _with_retries(read, attempts=self._retries, backoff_base=self._backoff)
+            for key, error in unreadable:
+                on_unreadable(key, E.map_exception(error, key=key))
+            yield page
+            if limit is not None:
+                limit -= len(page)
+            if after is None:
+                break
 
     def values(
         self,
@@ -477,9 +546,12 @@ class KVault(Mapping):
         limit: int | None = None,
         *,
         batch_size: int = 128,
+        on_unreadable: Optional[Callable[[bytes, E.KohakuVaultError], None]] = None,
     ) -> Iterator[Any]:
-        """Iterate all matching values, using bounded row batches."""
-        for _, value in self.items(prefix, limit, batch_size=batch_size):
+        """Iterate all matching values, using bounded row batches; see ``items()``."""
+        for _, value in self.items(
+            prefix, limit, batch_size=batch_size, on_unreadable=on_unreadable
+        ):
             yield value
 
     def get(self, key: KeyType, default: Any = None) -> Any:
@@ -842,6 +914,7 @@ class KVault(Mapping):
         cap_bytes: int = 64 << 20,
         flush_threshold: int = 16 << 20,
         flush_interval: Optional[float] = None,
+        deletions: bool = False,
     ) -> None:
         """
         Enable write-back cache to batch writes.
@@ -855,6 +928,8 @@ class KVault(Mapping):
         flush_interval : float, optional
             If provided, start daemon thread that auto-flushes after this many
             seconds of idle time. Example: 5.0 = flush after 5 seconds of no writes.
+        deletions : bool, default=False
+            If True, delete() waits in the cache as well, in place of writing at once.
         """
         if self._closed:
             raise ValueError("Cannot operate on closed KVault")
@@ -863,13 +938,26 @@ class KVault(Mapping):
         ):
             raise E.InvalidArgument("flush_interval must be finite and positive")
         try:
-            self._native().enable_cache(cap_bytes, flush_threshold, flush_interval)
+            self._native().enable_cache(cap_bytes, flush_threshold, flush_interval, deletions)
         except Exception as ex:
             raise E.map_exception(ex)
 
         # Start daemon thread if interval specified
         if flush_interval is not None:
             self._start_daemon_thread(flush_interval)
+
+    def _enable_shared_cache(self, cap_bytes: int, flush_threshold: int) -> None:
+        """The cache of a ``Vault``: flushed in one commit with its other tables."""
+        if self._read_only:
+            return
+        try:
+            self._native().enable_cache(cap_bytes, flush_threshold, None, True, True)
+        except Exception as ex:
+            raise E.map_exception(ex)
+
+    def waiting_keys(self) -> list[bytes]:
+        """Keys whose value or deletion is in the cache and not in the file yet."""
+        return self._native().waiting_keys()
 
     def disable_cache(self) -> None:
         """Disable write-back cache and stop daemon thread if running.
@@ -1051,6 +1139,8 @@ class KVault(Mapping):
                         if flushed > 0:
                             last_flush = time.time()
                 except Exception as ex:
+                    if isinstance(ex, E.DatabaseBusy) and ex.holder is not None:
+                        continue  # A batch is open; the rows go on waiting.
                     self._background_flush_error = ex
                     try:
                         warnings.warn(
