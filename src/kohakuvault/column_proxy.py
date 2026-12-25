@@ -67,6 +67,8 @@ class Column(MutableSequence):
         self._buffer = bytearray()
         self._offsets = bytearray(8)
         self._pending_rows = 0
+        # How often rows went from the buffer to the file, or back.
+        self._moves = 0
 
     @property
     def name(self) -> str:
@@ -88,8 +90,13 @@ class Column(MutableSequence):
 
     def __len__(self) -> int:
         self._check_open()
-        with self._lock:
-            return self._inner.length(self._col_id) + self._pending_rows
+        while True:
+            moves = self._moves
+            # Asked before the lock is taken: whoever has the file waits for that lock.
+            length = self._inner.length(self._col_id)
+            with self._lock:
+                if self._moves == moves:
+                    return length + self._pending_rows
 
     def _index(self, index: int) -> int:
         try:
@@ -376,6 +383,7 @@ class Column(MutableSequence):
             self._buffer.clear()
             self._offsets = bytearray(8)
             self._pending_rows = 0
+            self._moves += 1
             flushed.set()
             return size
 
@@ -386,6 +394,7 @@ class Column(MutableSequence):
             self._buffer = bytearray(payload)
             self._offsets = bytearray(8) if offsets is None else bytearray(offsets)
             self._pending_rows = rows
+            self._moves += 1
             if later_rows:
                 # Only the ends of the rows count; the leading zero is there already.
                 self._keep(
@@ -484,6 +493,7 @@ class ColumnVault:
         self._state = _ColumnState(read_only)
         self._process = os.getpid()
         self._columns = {}
+        self._deletions = 0
         self._lock = threading.RLock()
         self._cache_config = None
         self._pause_flush = 0
@@ -518,30 +528,46 @@ class ColumnVault:
         codec = ColumnCodec(dtype)
         size = block_bytes if block_bytes is not None else chunk_bytes
         size = self._block_bytes if size is None else size
-        with Batch(self._inner), self._lock:
-            self._check_writable()
-            col_id = self._inner.create(name, dtype, codec.elem_size, size)
-            cls = Column if codec.elem_size else VarSizeColumn
-            column = cls(self, col_id, name, codec, size)
-            self._columns[name] = column
-            if self._cache_config is not None:
-                column.enable_cache(*self._cache_config)
-            return column
+        deletions = self._deletions
+        col_id = self._inner.create(name, dtype, codec.elem_size, size)
+        with self._lock:
+            if self._deletions == deletions:
+                return self._opened(name, col_id, codec, size)
+        # Another thread may have deleted this very column again.
+        try:
+            found = self[name]
+        except E.NotFound:
+            found = None
+        if found is not None and found._col_id == col_id:
+            return found
+        return self._column(name, col_id, codec, size)
 
     def __getitem__(self, name: str) -> Column:
         self._check_open()
-        with self._lock:
+        while True:
+            known = self._columns.get(name)
+            # Asked before the lock is taken: whoever has the file waits for that lock.
             try:
                 col_id, dtype, block_bytes = self._inner.info(name)
             except KeyError as error:
                 raise E.NotFound(name) from error
-            cached = self._columns.get(name)
-            if cached is not None and cached._col_id == col_id:
-                return cached
-            codec = ColumnCodec(dtype)
-            cls = Column if codec.elem_size else VarSizeColumn
-            column = cls(self, col_id, name, codec, block_bytes)
-            self._columns[name] = column
+            if known is not None and known._col_id == col_id:
+                return known
+            with self._lock:
+                if self._columns.get(name) is known:
+                    return self._opened(name, col_id, ColumnCodec(dtype), block_bytes)
+
+    def _column(self, name, col_id, codec, block_bytes) -> Column:
+        cls = Column if codec.elem_size else VarSizeColumn
+        return cls(self, col_id, name, codec, block_bytes)
+
+    def _opened(self, name, col_id, codec, block_bytes) -> Column:
+        """The one object for the column ``col_id``, whose rows ``flush_cache()`` writes."""
+        with self._lock:
+            known = self._columns.get(name)
+            if known is not None and known._col_id == col_id:
+                return known
+            column = self._columns[name] = self._column(name, col_id, codec, block_bytes)
             if self._cache_config is not None:
                 column.enable_cache(*self._cache_config)
             return column
@@ -568,6 +594,7 @@ class ColumnVault:
                 column.flush_cache()
             deleted = self._inner.delete_column(name)
             self._columns.pop(name, None)
+            self._deletions += 1
             if there:
                 self._inner.when_undone(lambda: self._bring_back(column))
             return deleted

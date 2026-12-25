@@ -10,7 +10,7 @@ use super::cache::{upsert_sql, Entry};
 use super::compress::{expand, is_compressed};
 use super::header::HEADER_SIZE;
 use super::{_KVault, ops::to_key_bytes};
-use crate::common::opening::Steps;
+use crate::common::opening::{Pause, Steps};
 use crate::common::{open_blob, VaultError};
 
 thread_local! {
@@ -61,6 +61,7 @@ impl _KVault {
     fn stream_callback<T>(&self, callback: impl FnOnce(Python<'_>) -> PyResult<T>) -> PyResult<T> {
         CALLBACK_VAULTS.with(|active| active.borrow_mut().push(self as *const Self as usize));
         let _guard = CallbackGuard;
+        let _pause = Pause::new();
         Python::with_gil(callback)
     }
 

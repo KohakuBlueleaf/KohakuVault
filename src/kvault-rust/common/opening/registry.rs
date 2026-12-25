@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags};
 
+use super::fork::{was_cut, Work};
 use super::{file_key, FileKey, Mode, Opening, Wish};
 use crate::common::VaultError;
 
@@ -18,15 +20,14 @@ struct Entry {
 
 struct Registry {
     entries: Vec<Entry>,
-    /// Paths that threads are opening now.
-    coming: Vec<String>,
-    /// Files that this process inherited in the middle of something from the one it was
-    /// forked from, and may not open.
+    /// What came with the fork that made this process, and is not closed yet.
+    inherited: Vec<(FileKey, Arc<Opening>)>,
+    /// Files that somebody had the turn of at that moment. They stay shut here.
     in_use: Vec<FileKey>,
 }
 
 static REGISTRY: Mutex<Registry> =
-    Mutex::new(Registry { entries: Vec::new(), coming: Vec::new(), in_use: Vec::new() });
+    Mutex::new(Registry { entries: Vec::new(), inherited: Vec::new(), in_use: Vec::new() });
 
 /// Whether `path` names a file, and not a database in memory or an SQLite address.
 pub(super) fn names_a_file(path: &str) -> bool {
@@ -47,39 +48,23 @@ fn find(file: &FileKey, mode: Mode) -> Option<Arc<Opening>> {
         .find(|opening| opening.may_be_joined())
 }
 
-/// A path in `Registry::coming`, taken out when this is dropped.
-struct Coming<'a>(&'a str);
-
-impl<'a> Coming<'a> {
-    fn new(path: &'a str) -> Self {
-        REGISTRY.lock().coming.push(path.to_string());
-        Self(path)
-    }
-}
-
-impl Drop for Coming<'_> {
-    fn drop(&mut self) {
-        let coming = &mut REGISTRY.lock().coming;
-        if let Some(place) = coming.iter().position(|path| path == self.0) {
-            coming.swap_remove(place);
-        }
-    }
-}
-
 impl Opening {
     /// The opening of the file at `path`, made if there is none that has the same mode.
     pub(crate) fn join(path: &str, wish: Wish) -> Result<Arc<Self>, VaultError> {
+        if was_cut() {
+            return Err(cut_off(path));
+        }
+        let _work = Work::new();
         let shared = names_a_file(path);
+        clear_inherited(path, wish.mode)?;
         let file = file_key(Path::new(path)).filter(|_| shared);
         if let Some(file) = &file {
-            check_in_use(path, file)?;
             if let Some(found) = find(file, wish.mode) {
                 found.grow(wish.sizes);
                 return Ok(found);
             }
         }
 
-        let coming = Coming::new(path);
         let made = Arc::new(Self::open(path, wish)?);
         let Some(file) = made.file() else {
             return Ok(made);
@@ -104,11 +89,7 @@ impl Opening {
             .entries
             .push(Entry { file: file.clone(), mode: wish.mode, shared, opening });
         drop(registry);
-        drop((others, coming));
-        if let Err(error) = check_in_use(path, &file) {
-            made.skip_checkpoint();
-            return Err(error);
-        }
+        drop(others);
         match first {
             Some(first) => {
                 first.grow(wish.sizes);
@@ -119,16 +100,57 @@ impl Opening {
     }
 }
 
-fn check_in_use(path: &str, file: &FileKey) -> Result<(), VaultError> {
-    if !REGISTRY.lock().in_use.contains(file) {
-        return Ok(());
+/// The file that `path` leads to. Nothing of it is read or locked.
+fn file_of(path: &str, mode: Mode) -> Option<FileKey> {
+    if !path.starts_with("file:") {
+        return file_key(Path::new(path)).filter(|_| names_a_file(path));
     }
-    Err(VaultError::OtherProcess(format!(
-        "{path} was being used at the very moment in which this process was forked, and \
-         cannot be opened here: what is written could be lost. Start the process with \
-         multiprocessing.get_context(\"spawn\"), or fork while no thread uses the file and \
-         no batch is open"
-    )))
+    let access = match mode {
+        Mode::Read => OpenFlags::SQLITE_OPEN_READ_ONLY,
+        _ => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    };
+    let conn = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_URI).ok()?;
+    let file = conn.path().filter(|path| !path.is_empty())?;
+    file_key(Path::new(file))
+}
+
+/// Make sure that a connection to the file at `path` can be opened in this process.
+///
+/// SQLite keeps a list of the locks a process has on each file. A forked child has a copy
+/// of it and none of the locks: a connection of its own would believe that it is
+/// protected. The entry goes with the inherited connections, so they are closed first,
+/// without touching the file.
+fn clear_inherited(path: &str, mode: Mode) -> Result<(), VaultError> {
+    {
+        let registry = REGISTRY.lock();
+        if registry.inherited.is_empty() && registry.in_use.is_empty() {
+            return Ok(());
+        }
+    }
+    let Some(file) = file_of(path, mode) else {
+        return Ok(());
+    };
+    let mut registry = REGISTRY.lock();
+    let inherited = std::mem::take(&mut registry.inherited);
+    for (other, opening) in inherited {
+        if other != file {
+            registry.inherited.push((other, opening));
+        } else if !opening.close_inherited() {
+            registry.in_use.push(other);
+        }
+    }
+    match registry.in_use.contains(&file) {
+        true => Err(cut_off(path)),
+        false => Ok(()),
+    }
+}
+
+fn cut_off(path: &str) -> VaultError {
+    VaultError::OtherProcess(format!(
+        "{path} cannot be opened here, because this process was forked while a thread was \
+         using a vault or had a batch open: what is written could be lost. Start the process \
+         with multiprocessing.get_context(\"spawn\"), or fork while no thread uses a vault"
+    ))
 }
 
 /// Take an opening whose file is closed out of the registry.
@@ -139,40 +161,20 @@ pub(super) fn forget(opening: &Opening) {
         .retain(|entry| !std::ptr::eq(entry.opening.as_ptr(), opening));
 }
 
-/// Keep the registry still while the process is forked.
+/// In a process that was just forked: keep what came with it, so that nothing closes it.
+/// `false` if that cannot be told.
 #[cfg(feature = "python")]
-pub(crate) fn hold_registry() {
-    std::mem::forget(REGISTRY.lock());
-}
-
-/// End what [`hold_registry`] began.
-///
-/// SQLite keeps a list of the locks this process has on a file. The child has a copy of it
-/// and none of the locks: until the inherited connections are closed, a connection of its
-/// own would believe that it is protected. So they are closed here, without touching the
-/// file. One that was in use at that moment cannot be, and its file stays shut.
-#[cfg(feature = "python")]
-pub(crate) fn release_registry(in_child: bool) {
-    // Locked by `hold_registry` on this thread.
-    unsafe {
-        if in_child {
-            let registry = &mut *REGISTRY.data_ptr();
-            let mut in_use = std::mem::take(&mut registry.in_use);
-            for path in registry.coming.drain(..) {
-                in_use.extend(file_key(Path::new(&path)));
-            }
-            for entry in registry.entries.drain(..) {
-                // One without users is being closed by a thread that is not here.
-                let closed = entry
-                    .opening
-                    .upgrade()
-                    .is_some_and(|it| it.close_inherited());
-                if !closed {
-                    in_use.push(entry.file);
-                }
-            }
-            registry.in_use = in_use;
+pub(super) fn inherit() -> bool {
+    let Some(mut registry) = REGISTRY.try_lock() else {
+        return false;
+    };
+    let registry = &mut *registry;
+    for Entry { file, opening, .. } in registry.entries.drain(..) {
+        match opening.upgrade() {
+            Some(opening) => registry.inherited.push((file, opening)),
+            // A thread that is not here was about to close it.
+            None => registry.in_use.push(file),
         }
-        REGISTRY.force_unlock();
     }
+    true
 }

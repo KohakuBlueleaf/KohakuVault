@@ -35,7 +35,9 @@ mod py {
     use sqlite_vec::sqlite3_vec_init;
     use std::ffi::c_char;
 
-    use crate::common::opening::{hold_registry, release_registry, tell_tasks_apart};
+    use crate::common::opening::{
+        after_fork_in_child, after_fork_in_parent, before_fork, tell_tasks_apart,
+    };
     use crate::{col, kv, packer, skiplist, textvault, tree, vault, vkvault};
 
     static TASK_NOW: std::sync::OnceLock<Py<PyAny>> = std::sync::OnceLock::new();
@@ -57,13 +59,17 @@ mod py {
     /// To be called right before the process is forked.
     #[pyfunction]
     fn _before_fork() {
-        hold_registry();
+        before_fork();
     }
 
     /// To be called right after, in both processes.
     #[pyfunction]
     fn _after_fork(in_child: bool) {
-        release_registry(in_child);
+        if in_child {
+            after_fork_in_child();
+        } else {
+            after_fork_in_parent();
+        }
     }
 
     // Register sqlite-vec once before concurrent connection creation.

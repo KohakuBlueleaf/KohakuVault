@@ -113,7 +113,7 @@ kv.flush_cache()
 
 - Values larger than `cap_bytes` bypass the cache unless an enabled cache is locked; then the write raises `DatabaseBusy` before changing storage. A successful bypass supersedes the earlier pending value for that key.
 - `flush_cache()` only clears dirty entries after its transaction commits. A failed flush leaves the batch cached and readable so the caller can retry; `flush_cache()` and `disable_cache()` do not automatically retry failures.
-- `enable_cache(deletions=True)` lets `delete()` wait in the cache like a write; it still says whether there was something to delete. `waiting_keys()` lists the keys that wait. To let several tables wait for one common commit see [Rows that wait](vault.md#rows-that-wait).
+- `waiting_keys()` lists the keys that wait. To let several tables wait for one common commit, deletions included, see [Rows that wait](vault.md#rows-that-wait).
 - `close(discard=True)` gives up what waits and writes nothing more, for a drive that is gone.
 - `disable_cache()` flushes and removes the cache as one synchronized operation. Concurrent successful writes survive the transition. Calling it while `lock_cache()` is active raises `DatabaseBusy` and keeps the cache enabled; retry after leaving the context.
 - Nested `lock_cache()` contexts suppress publication of new flush batches until the last context exits. An already in-flight batch may still commit; entering the context does not wait for or undo it. A flush waiting for the writer connection rechecks the flag before publishing a batch. This is not a database transaction and does not prevent other callers from writing. A full locked cache raises `DatabaseBusy`; leave the context and flush before retrying.

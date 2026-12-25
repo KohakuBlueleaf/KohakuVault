@@ -217,7 +217,7 @@ def test_a_batch_the_file_refuses_is_nothing_even_if_the_error_is_caught(tmp_pat
     state["full"] = 1
     with pytest.raises(Exception, match="full"):
         vault.flush()
-    assert vault.waiting() == {"events": [b"3", b"waiting"], "state": [b"full"]}
+    assert events.waiting_keys() == [b"3", b"waiting"] and state.waiting_keys() == [b"full"]
     assert list(events.keys()) == [b"3"]
     state.delete("full")
     vault.close()
@@ -225,44 +225,36 @@ def test_a_batch_the_file_refuses_is_nothing_even_if_the_error_is_caught(tmp_pat
         assert dict(events.items()) == {b"3": 3}
 
 
-def test_rows_wait_for_one_commit_and_are_told_after_it(tmp_path):
+def test_rows_wait_for_one_commit(tmp_path):
     path = tmp_path / "wait.db"
     vault = Vault(path)
     a, b = vault.kv("a"), vault.kv("b")
     a["old"] = "old"
     vault.enable_cache()
-    told = []
-
-    def listener(rows):
-        with KVault(path, table="a", read_only=True) as committed:
-            told.append((rows, len(committed)))
-
-    unsubscribe = vault.on_commit(listener)
+    # A handle that knows nothing of what waits.
+    committed = [KVault(path, table=name, read_only=True) for name in "ab"]
     for number in range(5):
         a[f"{number}"] = number
         b[f"{number}"] = number
     assert a.delete("old") is True and a.delete("never") is False
     assert "old" not in a and len(a) == 5 and [*a.keys()] == [b"0", b"1", b"2", b"3", b"4"]
-    assert told == []
+    assert [[*table.keys()] for table in committed] == [[b"old"], []]
     assert vault.flush() == 11
-    assert told == [({"a": [b"0", b"1", b"2", b"3", b"4", b"old"], "b": [*b.keys()]}, 5)]
+    assert [len(table) for table in committed] == [5, 5] and "old" not in committed[0]
 
     # What waits is in the file before a batch begins, and the batch lies over it.
-    told.clear()
     a["0"] = "waiting"
     with vault.batch():
         a["0"] = "batch"
         a["5"] = 5
-        # A listener that writes would otherwise write into the batch.
-        assert a["0"] == "batch" and told == []
-    assert told == [({"a": [b"0"]}, 6), ({"a": [b"0", b"5"]}, 6)]
-    unsubscribe()
+        assert a["0"] == "batch" and committed[0]["0"] == "waiting"
+    assert committed[0]["0"] == "batch" and committed[0]["5"] == 5
     with vault.batch() as batch:
         a["6"] = 6
         batch.commit()
         assert not vault.in_batch() and _in_thread(lambda: a["6"])[0] == 6
-    vault.close()
-    assert len(told) == 2
+    for table in (vault, *committed):
+        table.close()
 
 
 def test_without_a_log_a_reader_delays_the_end_and_nothing_is_half(tmp_path):
@@ -291,9 +283,10 @@ from kohakuvault import Vault
 vault = Vault(sys.argv[1])
 vault.enable_cache()
 a, b, notes = vault.kv("a"), vault.kv("b"), vault.text("notes")
-number = len(notes)
-print("ready", flush=True)
+begun = number = len(notes)
 while True:
+    if number == begun + 3:
+        print("wrote", flush=True)
     number += 1
     if number % 3:
         with vault.batch():
@@ -315,8 +308,8 @@ def test_a_killed_program_leaves_tables_that_agree(tmp_path):
         writer = subprocess.Popen(
             [sys.executable, "-c", _WRITER, str(path)], stdout=subprocess.PIPE
         )
-        assert writer.stdout.readline().strip() == b"ready"
-        time.sleep(0.15 + 0.037 * turn)
+        assert writer.stdout.readline().strip() == b"wrote"
+        time.sleep(0.01 + 0.037 * turn)
         writer.kill()
         writer.wait()
         writer.stdout.close()

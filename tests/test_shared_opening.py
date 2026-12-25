@@ -1,6 +1,8 @@
 """The tables of one file that a process has open share one opening of it."""
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -11,31 +13,39 @@ import pytest
 from kohakuvault import ColumnVault, KohakuVaultError, KVault, TextVault, Vault, VectorKVault
 
 
-def _handles():
-    """How many handles this process has open, where the system tells."""
+def _open_files(path):
+    """How many handles of this process lead to ``path`` or to a file beside it."""
     if sys.platform == "win32":
         import ctypes
+        from ctypes import wintypes
 
-        count = ctypes.c_ulong()
-        process = ctypes.windll.kernel32.GetCurrentProcess
-        process.restype = ctypes.c_void_p
-        get = ctypes.windll.kernel32.GetProcessHandleCount
-        get.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-        assert get(process(), ctypes.byref(count))
-        return count.value
-    if os.path.isdir("/proc/self/fd"):
-        return len(os.listdir("/proc/self/fd"))
-    pytest.skip("this system does not tell")
+        system = ctypes.WinDLL("kernel32")
+        system.GetFileType.argtypes = [wintypes.HANDLE]
+        name_of = system.GetFinalPathNameByHandleW
+        name_of.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+        names, name = [], ctypes.create_unicode_buffer(1024)
+        on_disk = 1
+        for handle in range(4, 1 << 15, 4):
+            if system.GetFileType(handle) == on_disk and name_of(handle, name, 1024, 0):
+                names.append(name.value)
+    elif os.path.isdir("/proc/self/fd"):
+        names = []
+        for handle in os.listdir("/proc/self/fd"):
+            with contextlib.suppress(OSError):
+                names.append(os.readlink(f"/proc/self/fd/{handle}"))
+    else:
+        pytest.skip("this system does not tell")
+    return sum(os.path.basename(name).startswith(path.name) for name in names)
 
 
 def test_ten_tables_open_the_file_once_and_close_it_with_the_last(tmp_path):
     path = tmp_path / "shared.db"
-    before = _handles()
     first = KVault(path)
-    alone = _handles() - before
+    alone = _open_files(path)
+    assert alone > 0
     tables = [KVault(path, table=f"t{number}") for number in range(8)]
     tables += [TextVault(str(path)), VectorKVault(str(path), dimensions=4), ColumnVault(path)]
-    assert _handles() - before <= alone + 2
+    assert _open_files(path) <= alone + 2
 
     for number, table in enumerate(tables[:8]):
         table.enable_cache()
@@ -49,6 +59,7 @@ def test_ten_tables_open_the_file_once_and_close_it_with_the_last(tmp_path):
     tables[8].insert("still here", 1)
     for table in tables[8:]:
         table.close()
+    assert _open_files(path) == 0
     os.remove(path)
     assert os.listdir(tmp_path) == []
 
@@ -267,3 +278,64 @@ def test_a_child_may_not_open_a_file_that_was_in_use_at_the_fork(tmp_path):
     vault.close()
     with KVault(path, table="a") as own:
         assert sorted(own.keys()) == [b"parent", b"thread"]
+
+
+@_forks
+def test_a_child_lets_go_of_what_it_was_given_when_it_opens_the_file(tmp_path):
+    path = tmp_path / "given.db"
+    a = KVault(path)
+    a["parent"] = 1
+    assert a["parent"] == 1
+    given = _open_files(path)
+    assert given > 0
+
+    def work():
+        # A fork closes nothing, and an inherited handle that is gone neither.
+        assert _open_files(path) == given
+        a.close()
+        KVault(tmp_path / "other.db").close()
+        assert _open_files(path) == given
+        with KVault(f"file:{path}") as own:
+            own["child"] = 1
+        assert _open_files(path) == 0
+
+    assert _forked(work)()
+    assert a["child"] == 1
+    a.close()
+
+
+@_forks
+@pytest.mark.parametrize("opens", [False, True])
+def test_no_child_hangs_while_threads_work(tmp_path, opens):
+    """Locks of SQLite that a thread of the parent holds are never let go of in a child."""
+    idle, busy = KVault(tmp_path / "idle.db"), KVault(tmp_path / "busy.db")
+    idle["parent"] = 1
+    stop = threading.Event()
+
+    def use(name):
+        number = 0
+        while not stop.is_set():
+            number += 1
+            busy[f"{name}{number % 500}"] = b"v" * 300
+            busy.get(f"{name}{number * 7 % 500}")
+
+    threads = [threading.Thread(target=use, args=(name,)) for name in "abc"]
+    for thread in threads:
+        thread.start()
+
+    def work(number):
+        # Ends a child that hangs.
+        signal.alarm(20)
+        if opens:
+            with contextlib.suppress(KohakuVaultError):
+                with KVault(tmp_path / "idle.db") as own:
+                    own[f"{number}"] = 1
+
+    try:
+        assert all([_forked(lambda: work(number))() for number in range(150)])
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(20)
+        idle.close()
+        busy.close()

@@ -2,7 +2,6 @@
 
 import os
 import threading
-import weakref
 from typing import Any, Callable, Dict, List, Optional
 
 from . import errors as E
@@ -74,7 +73,6 @@ class Vault:
         self._lock = threading.RLock()
         self._tables: Dict[tuple, Any] = {}
         self._cache = None
-        self._listeners: Dict[object, Callable] = {}
         self._closed = False
         self._process = os.getpid()
         self._native = _mapped(
@@ -222,51 +220,6 @@ class Vault:
         """
         return _mapped(self._native.flush)
 
-    def waiting(self) -> Dict[str, List[bytes]]:
-        """The keys whose rows or deletions wait, for each table that has any."""
-        return _mapped(self._native.waiting)
-
-    def on_commit(self, listener: Callable[[Dict[str, List[bytes]]], None]) -> Callable[[], None]:
-        """Call ``listener({table: [keys]})`` after each commit to a key-value table.
-
-        It is called on the thread that wrote, once the rows are in the file; for rows
-        that were waiting when a batch began that is after the batch. Keys that
-        ``clear()`` removed are not named. Returns a function that ends it; it also ends
-        with this ``Vault``.
-        """
-        key = object()
-        self._listeners[key] = listener
-        vault = weakref.ref(self)
-
-        # The file is open as long as somebody uses it, so it must not refer to the vault.
-        def tell(rows):
-            listener = getattr(vault(), "_listeners", {}).get(key)
-            if listener is not None:
-                listener(rows)
-
-        number = _mapped(self._native.on_commit, tell)
-
-        def unsubscribe():
-            if self._listeners.pop(key, None) is not None:
-                self._native.off_commit(number)
-
-        return unsubscribe
-
-    # Upkeep
-
-    def checkpoint(self) -> None:
-        """Move what is in the write-ahead log into the file."""
-        _mapped(self._native.checkpoint)
-
-    def optimize(self) -> None:
-        """Rebuild the file without its free pages. Can take long."""
-        _mapped(self._native.optimize)
-
-    def reader_pool_stats(self) -> Dict[str, int]:
-        """Idle readers, and the bytes of their page caches."""
-        count, cache_bytes = _mapped(self._native.reader_pool_stats)
-        return {"idle_connections": count, "sqlite_cache_bytes": cache_bytes}
-
     def close(self, discard: bool = False) -> None:
         """Write what waits and close all tables.
 
@@ -289,7 +242,6 @@ class Vault:
         with self._lock:
             self._closed = True
             self._tables.clear()
-            self._listeners.clear()
         self._native.close(discard)
 
     def __enter__(self):

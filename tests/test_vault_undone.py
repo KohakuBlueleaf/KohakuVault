@@ -1,10 +1,8 @@
 """What open tables and columns believe about a file after a batch was taken back."""
 
-import gc
 import subprocess
 import sys
 import threading
-import weakref
 from contextlib import suppress
 
 import pytest
@@ -145,35 +143,17 @@ def test_a_table_the_file_refuses_does_not_hold_up_the_others(tmp_path):
     good["1"], bad["1"] = 1, 1
     with pytest.raises(Exception, match="waits for bad .*no such table"):
         vault.flush()
-    assert vault.waiting() == {"bad": [b"1"]}
+    assert good.waiting_keys() == [] and bad.waiting_keys() == [b"1"]
     good["2"] = 2
     with vault.batch():
         good["3"] = 3
-    assert vault.waiting() == {"bad": [b"1"]}
+    assert good.waiting_keys() == [] and bad.waiting_keys() == [b"1"]
     assert bad["1"] == 1
     _sql(path, "ALTER TABLE away RENAME TO bad")
     assert vault.flush() == 1
     vault.close()
     with KVault(path, table="good") as good, KVault(path, table="bad") as bad:
         assert sorted(good.keys()) == [b"1", b"2", b"3"] and sorted(bad.keys()) == [b"1", b"old"]
-
-
-def test_a_listener_never_writes_into_the_batch_it_is_told_before(tmp_path):
-    with Vault(tmp_path / "told.db") as vault:
-        a, log = vault.kv("a"), vault.kv("log")
-        vault.enable_cache()
-
-        def listener(rows):
-            for key in rows.get("a", []):
-                log[b"seen-" + key] = 1
-
-        vault.on_commit(listener)
-        a["x"] = 1
-        with pytest.raises(_Back), vault.batch():
-            a["y"] = 1
-            raise _Back
-        vault.flush()
-        assert list(a.keys()) == [b"x"] and list(log.keys()) == [b"seen-x"]
 
 
 def test_the_last_deletion_of_another_thread_counts(tmp_path):
@@ -260,20 +240,6 @@ def test_a_row_that_was_taken_is_no_error(tmp_path):
     vault.close()
 
 
-def test_a_vault_is_let_go_of_although_its_listener_knows_it(tmp_path):
-    path = tmp_path / "let_go.db"
-    vault = Vault(path)
-    seen = []
-    vault.on_commit(lambda rows: seen.append((len(vault.kv("a")), rows)))
-    vault.kv("a")["1"] = 1
-    assert seen == [(1, {"a": [b"1"]})]
-    known = weakref.ref(vault)
-    del vault
-    gc.collect()
-    assert known() is None
-    path.unlink()
-
-
 def test_rows_of_a_column_vault_nobody_closed_are_written_at_the_end(tmp_path):
     path = tmp_path / "end.db"
     script = """
@@ -286,3 +252,35 @@ columns.create_column("n", "i64").extend([1, 2, 3])
     subprocess.run([sys.executable, "-c", script, str(path)], check=True, timeout=60)
     with ColumnVault(path) as columns:
         assert columns["n"].read() == [1, 2, 3]
+
+
+def test_two_threads_of_a_database_in_memory_do_not_wait_for_each_other(tmp_path):
+    """One makes, deletes and fills columns, the other looks them up and counts rows."""
+    columns = ColumnVault(":memory:")
+    kept = columns.create_column("kept", "i64")
+    kept.enable_cache()
+    stop, problems, counts = threading.Event(), [], []
+
+    def look():
+        try:
+            while not stop.is_set():
+                counts.append(len(columns["kept"]))
+        except Exception as error:
+            problems.append(error)
+
+    thread = threading.Thread(target=look)
+    thread.start()
+    try:
+        for number in range(300):
+            kept.append(number)
+            if number % 7 == 0:
+                kept.flush_cache()
+            columns.create_column(f"{number}", "i64").append(number)
+            assert columns.delete_column(f"{number}")
+    finally:
+        stop.set()
+        thread.join(20)
+    # Neither ever ran into ``DatabaseBusy``, and no row was counted twice or not at all.
+    assert problems == [] and counts == sorted(counts)
+    assert kept.read() == list(range(300))
+    columns.close()

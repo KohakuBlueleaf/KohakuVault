@@ -6,11 +6,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
 
-use crate::common::opening::{Mode, OpenBatch, Opening, Sizes, Wish, Written, PATIENCE};
-use crate::common::{checkpoint_wal, VaultError};
-use crate::kv::cache::KvCache;
+use crate::common::opening::{Mode, OpenBatch, Opening, Sizes, Wish, PATIENCE};
+use crate::common::VaultError;
 
 /// An opening, and how long its user waits for others.
 pub(crate) type Share = (Arc<Opening>, Duration);
@@ -38,32 +36,10 @@ pub(crate) fn begin_batch(
     Ok(_Batch { open: Mutex::new(Some(open)) })
 }
 
-/// `{table: [key, ...]}` in the order of the writes, each key once.
-fn by_table(py: Python<'_>, written: &Written) -> PyResult<Py<PyDict>> {
-    let tables = PyDict::new(py);
-    for (table, key) in written {
-        let keys = match tables.get_item(&**table)? {
-            Some(keys) => keys.downcast_into::<PyDict>()?,
-            None => {
-                let keys = PyDict::new(py);
-                tables.set_item(&**table, &keys)?;
-                keys
-            }
-        };
-        keys.set_item(PyBytes::new(py, key), py.None())?;
-    }
-    let result = PyDict::new(py);
-    for (table, keys) in tables {
-        result.set_item(table, keys.downcast::<PyDict>()?.keys())?;
-    }
-    Ok(result.unbind())
-}
-
 #[pyclass]
 pub struct _Vault {
     slot: Mutex<Option<Arc<Opening>>>,
     patience: Duration,
-    listeners: Mutex<Vec<u64>>,
 }
 
 impl _Vault {
@@ -72,12 +48,6 @@ impl _Vault {
             .lock()
             .clone()
             .ok_or_else(|| VaultError::Py("Vault is closed".into()))
-    }
-
-    fn stop_listening(&self, opening: &Opening) {
-        for number in std::mem::take(&mut *self.listeners.lock()) {
-            opening.stop_listening(number);
-        }
     }
 
     /// What a table of this vault works on.
@@ -129,7 +99,7 @@ impl _Vault {
             },
         };
         let opening = py.allow_threads(|| Opening::join(path, wish))?;
-        Ok(Self { slot: Mutex::new(Some(opening)), patience, listeners: Mutex::new(Vec::new()) })
+        Ok(Self { slot: Mutex::new(Some(opening)), patience })
     }
 
     /// Begin a batch of this thread and task, or one nested in it. `who` names it to
@@ -149,83 +119,16 @@ impl _Vault {
         Ok(py.allow_threads(|| opening.flush(self.patience, &opening.kvs(), false)?.all())?)
     }
 
-    /// The keys that wait for their commit, for each kv table that has any.
-    fn waiting(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let opening = self.opening()?;
-        let waiting: Written = py.allow_threads(|| {
-            let mut waiting = Written::new();
-            for kv in opening.kvs() {
-                let keys = kv.cache.lock().unwrap().as_ref().map(KvCache::keys);
-                let keys = keys.unwrap_or_default().into_iter();
-                waiting.extend(keys.map(|key| (Arc::clone(&kv.table), key)));
-            }
-            waiting
-        });
-        by_table(py, &waiting)
-    }
-
-    /// Call `listener` with `{table: [key, ...]}` after each commit to a kv table.
-    fn on_commit(&self, listener: Py<PyAny>) -> PyResult<u64> {
-        let call = move |written: &Written| {
-            Python::with_gil(|py| {
-                let called = by_table(py, written).and_then(|keys| listener.call1(py, (keys,)));
-                // The rows are written: an error here is not one of the write.
-                if let Err(error) = called {
-                    error.write_unraisable(py, Some(listener.bind(py)));
-                }
-            });
-        };
-        let number = self.opening()?.listen(Arc::new(call));
-        self.listeners.lock().push(number);
-        Ok(number)
-    }
-
-    /// End what `on_commit` began.
-    fn off_commit(&self, number: u64) {
-        self.listeners.lock().retain(|other| *other != number);
-        if let Ok(opening) = self.opening() {
-            opening.stop_listening(number);
-        }
-    }
-
-    fn checkpoint(&self, py: Python<'_>) -> PyResult<i64> {
-        let opening = self.opening()?;
-        Ok(py.allow_threads(|| opening.outside_batches(self.patience, checkpoint_wal))?)
-    }
-
-    fn optimize(&self, py: Python<'_>) -> PyResult<()> {
-        let opening = self.opening()?;
-        Ok(py.allow_threads(|| {
-            opening.outside_batches(self.patience, |conn| {
-                Ok(conn.execute_batch("PRAGMA optimize; VACUUM;")?)
-            })
-        })?)
-    }
-
-    fn reader_pool_stats(&self, py: Python<'_>) -> PyResult<(usize, i64)> {
-        let opening = self.opening()?;
-        Ok(py.allow_threads(|| opening.reader_stats()))
-    }
-
     /// Let go of the file. With `discard` nothing more is written to it.
     #[pyo3(signature = (discard=false))]
     fn close(&self, py: Python<'_>, discard: bool) {
         let opening = self.slot.lock().take();
         py.allow_threads(move || {
             let Some(opening) = opening else { return };
-            self.stop_listening(&opening);
             if discard {
                 opening.skip_checkpoint();
             }
         });
-    }
-}
-
-impl Drop for _Vault {
-    fn drop(&mut self) {
-        if let Some(opening) = self.slot.lock().take() {
-            self.stop_listening(&opening);
-        }
     }
 }
 

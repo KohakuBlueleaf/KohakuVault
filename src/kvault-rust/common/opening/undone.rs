@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 
-use super::{Opening, Written};
+use super::Opening;
 use crate::common::VaultError;
 use crate::kv::cache::{same_entry, Entry, Waiting};
 
@@ -20,7 +20,6 @@ type Undo = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 pub(super) struct Notes {
-    pub(super) written: Written,
     /// What waited for a key when it was written past the cache.
     overwritten: Vec<(Arc<Waiting>, Vec<u8>, Entry)>,
     /// Statements that made what outlives the batch.
@@ -33,7 +32,6 @@ pub(super) struct Notes {
 /// Where the notes stood when a nested batch began.
 #[derive(Clone, Copy)]
 pub(super) struct Mark {
-    written: usize,
     overwritten: usize,
     made: usize,
     columns: usize,
@@ -52,7 +50,6 @@ impl Notes {
     }
 
     pub(super) fn append(&mut self, mut later: Self) {
-        self.written.append(&mut later.written);
         self.overwritten.append(&mut later.overwritten);
         self.made.append(&mut later.made);
         self.columns.append(&mut later.columns);
@@ -61,7 +58,6 @@ impl Notes {
 
     pub(super) fn mark(&self) -> Mark {
         Mark {
-            written: self.written.len(),
             overwritten: self.overwritten.len(),
             made: self.made.len(),
             columns: self.columns.len(),
@@ -72,7 +68,6 @@ impl Notes {
     /// Take out what was noted since `mark`.
     pub(super) fn since(&mut self, mark: Mark) -> Self {
         Self {
-            written: self.written.split_off(mark.written),
             overwritten: self.overwritten.split_off(mark.overwritten),
             made: self.made.split_off(mark.made),
             columns: self.columns.split_off(mark.columns),
@@ -81,11 +76,10 @@ impl Notes {
     }
 
     /// The writes are committed: drop what waited for the same keys.
-    pub(super) fn settle(self) -> Written {
+    pub(super) fn settle(self) {
         for (kv, key, entry) in self.overwritten {
             kv.retire(&key, &entry);
         }
-        self.written
     }
 
     /// The writes are taken back. Gives what is to be done once the connection is free.

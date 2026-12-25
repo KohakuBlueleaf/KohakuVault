@@ -1,16 +1,18 @@
 //! Who may write to an opening now.
 //!
 //! One thread has the turn at a time: for one operation, or for a whole batch. The
-//! others get it in the order in which they came.
+//! others get it in the order in which they came. One that comes while they are only just
+//! waiting may go first, so that two busy threads need not wake each other every time.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
+use super::fork::{Work, PAUSE};
 use crate::common::VaultError;
 
 static THREADS: AtomicU64 = AtomicU64::new(1);
@@ -50,6 +52,12 @@ pub(crate) enum Entered {
 /// How long a value that is streamed in may stand still while others wait.
 const STANDSTILL: Duration = Duration::from_secs(30);
 
+/// How long those who wait may be overtaken.
+const OVERTAKEN: Duration = Duration::from_micros(500);
+/// How often a thread looks before it sleeps.
+const LOOKS: u32 = 10;
+const LOOKS_AGAIN: Duration = Duration::from_millis(20);
+
 /// Who has the turn for longer than one short operation.
 #[derive(Clone, Default)]
 struct Holder {
@@ -83,20 +91,63 @@ impl Holder {
     }
 }
 
+struct Waiter {
+    ticket: u64,
+    came: Instant,
+    wake: Arc<Condvar>,
+    /// Whether it was woken and has not looked yet.
+    woken: bool,
+}
+
+impl Waiter {
+    fn call(&mut self) {
+        if !self.woken {
+            self.woken = true;
+            self.wake.notify_one();
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     // 0 while nobody has the turn.
     thread: u64,
     working: bool,
     holder: Option<Holder>,
-    queue: VecDeque<u64>,
+    queue: VecDeque<Waiter>,
     tickets: u64,
+}
+
+impl State {
+    /// Whether somebody who does not wait yet may have the turn.
+    fn is_open(&self) -> bool {
+        let first = self.queue.front();
+        self.thread == 0 && first.is_none_or(|first| first.came.elapsed() <= OVERTAKEN)
+    }
+
+    fn take(&mut self, thread: u64) -> Entered {
+        self.thread = thread;
+        self.working = true;
+        Entered::Alone
+    }
+
+    fn call_first(&mut self) {
+        if let Some(first) = self.queue.front_mut() {
+            first.call();
+        }
+    }
+
+    fn free(&mut self) {
+        self.working = false;
+        self.thread = 0;
+        self.holder = None;
+        self.call_first();
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Gate {
     state: Mutex<State>,
-    freed: Condvar,
     batch_thread: AtomicU64,
     batch_task: AtomicU64,
 }
@@ -126,47 +177,68 @@ impl Gate {
         task == 0 || task == this_task()
     }
 
-    /// Wait for the turn. A batch of somebody else is waited for `patience`, a single
-    /// operation until it is over.
-    pub(crate) fn enter(&self, path: &str, patience: Duration) -> Result<Entered, VaultError> {
+    /// Wait for the turn, and begin to work with it. A batch of somebody else is waited for
+    /// `patience`, a single operation until it is over.
+    pub(super) fn enter(
+        &self,
+        path: &str,
+        patience: Duration,
+    ) -> Result<(Entered, Work), VaultError> {
         if self.is_batch_thread() {
-            return self.enter_batch(path);
+            return Ok((self.enter_batch(path)?, Work::new()));
         }
+        let mut fork = None;
         let me = this_thread();
         let mut state = self.state.lock();
         if state.thread == me {
             return Err(reentered());
         }
-        if state.thread == 0 && state.queue.is_empty() {
-            state.thread = me;
-            state.working = true;
-            return Ok(Entered::Alone);
+        for look in 0..LOOKS {
+            if state.is_open() {
+                if let Some(work) = Work::try_new(&mut fork) {
+                    return Ok((state.take(me), work));
+                }
+            }
+            MutexGuard::unlocked(&mut state, || match look {
+                0..=2 => (0..4 << look).for_each(|_| std::hint::spin_loop()),
+                _ => std::thread::yield_now(),
+            });
         }
 
         let ticket = state.tickets;
         state.tickets += 1;
-        state.queue.push_back(ticket);
-        let came = Instant::now();
+        let (came, wake) = (Instant::now(), Arc::new(Condvar::new()));
+        state
+            .queue
+            .push_back(Waiter { ticket, came, wake: Arc::clone(&wake), woken: false });
         loop {
-            if state.thread == 0 && state.queue.front() == Some(&ticket) {
-                state.queue.pop_front();
-                state.thread = me;
-                state.working = true;
-                return Ok(Entered::Alone);
-            }
-            let Some(holder) = &state.holder else {
-                self.freed.wait(&mut state);
-                continue;
-            };
-            let until = holder.waited_for_until(came, patience);
-            if Instant::now() < until {
-                self.freed.wait_until(&mut state, until);
+            let first = state.queue.front().map(|first| first.ticket);
+            if state.thread == 0 && first == Some(ticket) {
+                if let Some(work) = Work::try_new(&mut fork) {
+                    state.queue.pop_front();
+                    return Ok((state.take(me), work));
+                }
+                wake.wait_for(&mut state, PAUSE);
                 continue;
             }
-            let refusal = holder.refusal(path, patience);
-            state.queue.retain(|other| *other != ticket);
-            self.freed.notify_all();
-            return Err(refusal);
+            let now = Instant::now();
+            let mut until = came + patience;
+            if let Some(holder) = &state.holder {
+                until = holder.waited_for_until(came, patience);
+                if now >= until {
+                    let refusal = holder.refusal(path, patience);
+                    state.queue.retain(|other| other.ticket != ticket);
+                    if state.thread == 0 {
+                        state.call_first();
+                    }
+                    return Err(refusal);
+                }
+            }
+            if let Some(me) = state.queue.iter_mut().find(|other| other.ticket == ticket) {
+                me.woken = false;
+            }
+            // Who waits for one operation looks now and then whether a batch came after it.
+            wake.wait_until(&mut state, until.max(now + LOOKS_AGAIN));
         }
     }
 
@@ -197,16 +269,10 @@ impl Gate {
             return self.enter_batch("").ok();
         }
         let mut state = self.state.lock();
-        if state.thread != 0 || !state.queue.is_empty() {
-            return None;
-        }
-        state.thread = this_thread();
-        state.working = true;
-        Some(Entered::Alone)
+        state.is_open().then(|| state.take(this_thread()))
     }
 
     /// Whether nobody has the turn, told without waiting.
-    #[cfg(feature = "python")]
     pub(crate) fn is_free(&self) -> bool {
         self.state.try_lock().is_some_and(|state| state.thread == 0)
     }
@@ -214,11 +280,9 @@ impl Gate {
     /// Give back what [`Self::enter`] gave.
     pub(crate) fn leave(&self, entered: Entered) {
         let mut state = self.state.lock();
-        state.working = false;
-        if entered == Entered::Alone {
-            state.thread = 0;
-            state.holder = None;
-            self.freed.notify_all();
+        match entered {
+            Entered::Alone => state.free(),
+            Entered::InBatch => state.working = false,
         }
     }
 
@@ -227,7 +291,6 @@ impl Gate {
         let mut state = self.state.lock();
         if state.holder.is_none() {
             state.holder = Some(Holder { who, moved: Some(Instant::now()) });
-            self.freed.notify_all();
         }
     }
 
@@ -246,8 +309,6 @@ impl Gate {
         state.holder = Some(Holder { who, moved: None });
         self.batch_task.store(task, Ordering::Release);
         self.batch_thread.store(state.thread, Ordering::Release);
-        // Who waits for an operation without an end now waits for a batch.
-        self.freed.notify_all();
     }
 
     /// End the turn that [`Self::hold`] kept.
@@ -255,10 +316,7 @@ impl Gate {
         let mut state = self.state.lock();
         self.batch_thread.store(0, Ordering::Release);
         self.batch_task.store(0, Ordering::Release);
-        state.holder = None;
-        state.working = false;
-        state.thread = 0;
-        self.freed.notify_all();
+        state.free();
     }
 }
 
@@ -278,7 +336,7 @@ mod tests {
         for number in 0..4 {
             let (other, said) = (Arc::clone(&gate), said.clone());
             others.push(std::thread::spawn(move || {
-                let entered = other.enter("f", SHORT).unwrap();
+                let (entered, _work) = other.enter("f", SHORT).unwrap();
                 said.send(number).unwrap();
                 other.leave(entered);
             }));
@@ -303,9 +361,9 @@ mod tests {
             .join()
             .unwrap();
         assert!(refused.to_string().contains("thread 'one'"));
-        assert!(gate.enter("f", SHORT).unwrap() == Entered::InBatch);
+        assert!(gate.enter("f", SHORT).unwrap().0 == Entered::InBatch);
         gate.leave(Entered::InBatch);
         gate.let_go();
-        assert!(gate.enter("f", SHORT).unwrap() == Entered::Alone);
+        assert!(gate.enter("f", SHORT).unwrap().0 == Entered::Alone);
     }
 }

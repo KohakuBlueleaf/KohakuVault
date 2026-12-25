@@ -914,7 +914,6 @@ class KVault(Mapping):
         cap_bytes: int = 64 << 20,
         flush_threshold: int = 16 << 20,
         flush_interval: Optional[float] = None,
-        deletions: bool = False,
     ) -> None:
         """
         Enable write-back cache to batch writes.
@@ -928,8 +927,6 @@ class KVault(Mapping):
         flush_interval : float, optional
             If provided, start daemon thread that auto-flushes after this many
             seconds of idle time. Example: 5.0 = flush after 5 seconds of no writes.
-        deletions : bool, default=False
-            If True, delete() waits in the cache as well, in place of writing at once.
         """
         if self._closed:
             raise ValueError("Cannot operate on closed KVault")
@@ -938,7 +935,7 @@ class KVault(Mapping):
         ):
             raise E.InvalidArgument("flush_interval must be finite and positive")
         try:
-            self._native().enable_cache(cap_bytes, flush_threshold, flush_interval, deletions)
+            self._native().enable_cache(cap_bytes, flush_threshold, flush_interval)
         except Exception as ex:
             raise E.map_exception(ex)
 

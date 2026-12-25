@@ -4,9 +4,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::fork::Work;
 use super::gate::Entered;
 use super::undone::Mark;
-use super::{last_reason, Opening, Written};
+use super::{last_reason, Opening};
 use crate::common::{is_busy, VaultError};
 
 /// The open batch of an opening.
@@ -14,8 +15,6 @@ pub(super) struct Batch {
     number: u64,
     // Where the notes stood when each nested batch began.
     marks: Vec<Mark>,
-    /// Keys whose rows waited and were committed right before the batch.
-    before: Written,
     /// Why nothing of the batch can be written any more.
     pub(super) failed: Option<String>,
 }
@@ -87,13 +86,11 @@ impl Opening {
         }
 
         let waiting = if flush { self.kvs() } else { Vec::new() };
-        let flushed = self.flush_in_turn(&turn, &waiting, false);
-        let before = flushed
+        self.flush_in_turn(&turn, &waiting, false)
             .map_err(|error| match error {
                 VaultError::Sqlite(error) => self.busy_elsewhere(error, patience),
                 other => other,
-            })?
-            .written;
+            })?;
         let conn = &turn.writer.conn;
         let begun = conn
             .execute_batch("BEGIN IMMEDIATE")
@@ -103,14 +100,12 @@ impl Opening {
             Ok(made) => made,
             Err(error) => {
                 self.look_at_failure(conn);
-                drop(turn);
-                self.tell(before);
                 return Err(error);
             }
         };
         self.notes.lock().made.extend(made);
-        let number = self.numbers.fetch_add(1, Ordering::Relaxed);
-        turn.writer.batch = Some(Batch { number, marks: Vec::new(), before, failed: None });
+        let number = self.batches.fetch_add(1, Ordering::Relaxed);
+        turn.writer.batch = Some(Batch { number, marks: Vec::new(), failed: None });
         turn.entered = None;
         self.gate.hold(who);
         drop(turn);
@@ -131,6 +126,7 @@ impl Opening {
 
     fn end_batch(&self, number: u64, level: usize, commit: bool) -> Result<(), VaultError> {
         self.check_process()?;
+        let work = Work::new();
         // Waits for an operation of the batch that is still running.
         let mut guard = self.writer.lock();
         let writer = &mut *guard;
@@ -162,13 +158,12 @@ impl Opening {
                 }
             }
             let actions = taken_back.taken_back();
-            drop(guard);
+            drop((guard, work));
             actions.run();
             return if commit { result } else { Ok(()) };
         }
 
         let failed = batch.check(&self.path);
-        let before = std::mem::take(&mut batch.before);
         writer.batch = None;
         let mut notes = std::mem::take(&mut *self.notes.lock());
         let mut result = if commit { failed } else { Ok(()) };
@@ -191,11 +186,8 @@ impl Opening {
             }
         }
         if committed {
-            let written = notes.settle();
+            notes.settle();
             self.gate.let_go();
-            drop(guard);
-            self.tell(before);
-            self.tell(written);
             return Ok(());
         }
         if !conn.is_autocommit() {
@@ -207,10 +199,9 @@ impl Opening {
         writer.patience = Duration::ZERO;
         let _ = conn.busy_timeout(writer.patience);
         self.try_make_owed(conn);
-        drop(guard);
+        drop((guard, work));
         actions.run();
         self.gate.let_go();
-        self.tell(before);
         result
     }
 }

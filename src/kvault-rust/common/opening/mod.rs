@@ -8,6 +8,7 @@
 #![cfg_attr(not(feature = "python"), allow(dead_code))]
 
 mod batch;
+mod fork;
 mod gate;
 mod identity;
 mod registry;
@@ -17,7 +18,7 @@ use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -27,19 +28,18 @@ use rusqlite::Connection;
 #[cfg(feature = "python")]
 pub(crate) use batch::OpenBatch;
 #[cfg(feature = "python")]
+pub(crate) use fork::{after_fork_in_child, after_fork_in_parent, before_fork, Pause};
+#[cfg(feature = "python")]
 pub(crate) use gate::tell_tasks_apart;
 pub(crate) use identity::{file_key, FileKey};
-#[cfg(feature = "python")]
-pub(crate) use registry::{hold_registry, release_registry};
 pub(crate) use undone::Gone;
 
 use self::batch::Batch;
+use self::fork::Work;
 use self::gate::{Entered, Gate};
 use self::registry::names_a_file;
 use self::undone::Notes;
-#[cfg(feature = "python")]
-use super::read_pool::close_untouched;
-use super::read_pool::{last_code, out_of_reach, NoReader, ReadPool};
+use super::read_pool::{close_untouched, last_code, out_of_reach, NoReader, ReadPool};
 use super::{open_connection, open_readonly_connection, reader_pool, VaultError};
 use crate::kv::cache::{Entry, FlushBatch, KvCache, Waiting};
 
@@ -116,16 +116,12 @@ struct Writer {
     batch: Option<Batch>,
 }
 
-/// Keys of kv tables whose rows were written or deleted, in their order.
-pub(crate) type Written = Vec<(Arc<str>, Vec<u8>)>;
-type Listener = Arc<dyn Fn(&Written) + Send + Sync>;
-
 pub(crate) struct Opening {
     path: String,
     process: u32,
     mode: Mode,
     gate: Gate,
-    // Not dropped in a forked process, where they were closed at the fork or never can be.
+    // Not dropped in a forked process, which closes them in its own time or never.
     writer: ManuallyDrop<Mutex<Writer>>,
     readers: ManuallyDrop<Option<ReadPool>>,
     wanted: Mutex<Sizes>,
@@ -135,9 +131,8 @@ pub(crate) struct Opening {
     owed: Mutex<Vec<String>>,
     owing: AtomicBool,
     kvs: Mutex<Vec<Weak<Waiting>>>,
-    listeners: Mutex<Vec<(u64, Listener)>>,
-    listening: AtomicUsize,
-    numbers: AtomicU64,
+    /// How many batches were begun.
+    batches: AtomicU64,
     /// Nobody joins any more, because the file could not be reached.
     lost: AtomicBool,
     no_checkpoint: AtomicBool,
@@ -182,9 +177,7 @@ impl Opening {
             owed: Mutex::new(Vec::new()),
             owing: AtomicBool::new(false),
             kvs: Mutex::new(Vec::new()),
-            listeners: Mutex::new(Vec::new()),
-            listening: AtomicUsize::new(0),
-            numbers: AtomicU64::new(1),
+            batches: AtomicU64::new(0),
             lost: AtomicBool::new(false),
             no_checkpoint: AtomicBool::new(false),
         })
@@ -205,6 +198,7 @@ impl Opening {
     }
 
     pub(crate) fn reader_stats(&self) -> (usize, i64) {
+        let _work = Work::new();
         self.readers.as_ref().map_or((0, 0), ReadPool::stats)
     }
 
@@ -245,9 +239,8 @@ impl Opening {
         file_key(Path::new(path))
     }
 
-    /// In a process that was forked: close the connections that came with it, if none was
-    /// in use at that moment. The file is not touched.
-    #[cfg(feature = "python")]
+    /// In a process that was forked: close the connections that came with it, if nobody
+    /// had the turn at that moment. The file is not touched.
     fn close_inherited(&self) -> bool {
         if !self.gate.is_free() || !self.readers.as_ref().is_none_or(ReadPool::close_inherited) {
             return false;
@@ -264,12 +257,24 @@ impl Opening {
     /// Wait for the writer connection.
     fn turn(&self, patience: Duration) -> Result<Turn<'_>, VaultError> {
         self.check_process()?;
-        let entered = self.gate.enter(&self.path, patience)?;
-        self.take_writer(entered, patience)
+        let work = Work::new();
+        if let Some(entered) = self.gate.try_enter() {
+            return self.take_writer(entered, patience, work);
+        }
+        // Waiting is no work.
+        drop(work);
+        let (entered, work) = self.gate.enter(&self.path, patience)?;
+        self.take_writer(entered, patience, work)
     }
 
-    fn take_writer(&self, entered: Entered, patience: Duration) -> Result<Turn<'_>, VaultError> {
-        let mut turn = Turn { opening: self, entered: Some(entered), writer: self.writer.lock() };
+    fn take_writer(
+        &self,
+        entered: Entered,
+        patience: Duration,
+        work: Work,
+    ) -> Result<Turn<'_>, VaultError> {
+        let mut turn =
+            Turn { opening: self, entered: Some(entered), writer: self.writer.lock(), _work: work };
         let wanted = *self.wanted.lock();
         let writer = &mut *turn.writer;
         if writer.sizes != wanted {
@@ -303,6 +308,7 @@ impl Opening {
         self.make_owed_for_readers();
         if !self.in_batch() {
             if let Some(readers) = self.readers.as_ref() {
+                let _work = Work::new();
                 match readers.take() {
                     Ok(reader) => {
                         let (result, lost) = readers.run(reader, snapshot, operation);
@@ -336,8 +342,9 @@ impl Opening {
         if !self.owes() || self.is_read_only() || self.gate.is_batch_thread() {
             return;
         }
+        let work = Work::new();
         if let Some(entered) = self.gate.try_enter() {
-            if let Ok(turn) = self.take_writer(entered, Duration::ZERO) {
+            if let Ok(turn) = self.take_writer(entered, Duration::ZERO, work) {
                 self.try_make_owed(&turn.writer.conn);
             }
         }
@@ -350,9 +357,13 @@ impl Opening {
         operation: impl FnOnce(&Connection) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
         self.check_process()?;
+        let work = Work::new();
         match self.gate.try_enter() {
-            Some(entered) => operation(&self.take_writer(entered, patience)?.writer.conn),
-            None => self.read(patience, false, operation),
+            Some(entered) => operation(&self.take_writer(entered, patience, work)?.writer.conn),
+            None => {
+                drop(work);
+                self.read(patience, false, operation)
+            }
         }
     }
 
@@ -398,7 +409,7 @@ impl Opening {
                 return Err(error.into());
             }
         };
-        let writing = Writing::new(self, conn);
+        let writing = Writing::new(conn);
         let mut result = operation(&writing);
         let notes = writing.notes.into_inner();
         if several && result.is_ok() {
@@ -417,9 +428,7 @@ impl Opening {
             actions.run();
             return result;
         }
-        let written = notes.settle();
-        drop(turn);
-        self.tell(written);
+        notes.settle();
         result
     }
 
@@ -442,7 +451,7 @@ impl Opening {
             conn.execute_batch("SAVEPOINT kv_step")
                 .map_err(VaultError::from)?;
         }
-        let writing = Writing::new(self, conn);
+        let writing = Writing::new(conn);
         let mut result = operation(&writing);
         let notes = writing.notes.into_inner();
         if several && result.is_ok() {
@@ -546,11 +555,7 @@ impl Opening {
             }
             return Ok(Flushed::default());
         }
-        let flushed = self.flush_in_turn(&turn, kvs, required);
-        drop(turn);
-        let mut flushed = flushed?;
-        self.tell(std::mem::take(&mut flushed.written));
-        Ok(flushed)
+        self.flush_in_turn(&turn, kvs, required)
     }
 
     fn flush_in_turn(
@@ -606,14 +611,6 @@ impl Opening {
         }
 
         flushed.count = batches.iter().map(|(_, batch)| batch.map.len()).sum();
-        if self.is_listened_to() {
-            for (kv, batch) in &batches {
-                let keys = batch.map.keys();
-                flushed
-                    .written
-                    .extend(keys.map(|key| (Arc::clone(&kv.table), key.clone())));
-            }
-        }
         // SQL has committed before readers stop seeing the rows.
         finish_flushes(batches, true);
         Ok(flushed)
@@ -650,44 +647,6 @@ impl Opening {
     pub(crate) fn is_overwritten(&self, kv: &Arc<Waiting>, key: &[u8], entry: &Entry) -> bool {
         self.notes.lock().has_overwritten(kv, key, entry)
     }
-
-    // Who wants to know
-
-    pub(crate) fn listen(&self, listener: Listener) -> u64 {
-        let number = self.numbers.fetch_add(1, Ordering::Relaxed);
-        let mut listeners = self.listeners.lock();
-        listeners.push((number, listener));
-        self.listening.store(listeners.len(), Ordering::Release);
-        number
-    }
-
-    pub(crate) fn stop_listening(&self, number: u64) {
-        let mut listeners = self.listeners.lock();
-        let gone = listeners.iter().position(|(other, _)| *other == number);
-        let gone = gone.map(|place| listeners.remove(place));
-        self.listening.store(listeners.len(), Ordering::Release);
-        drop(listeners);
-        drop(gone);
-    }
-
-    fn is_listened_to(&self) -> bool {
-        self.listening.load(Ordering::Acquire) > 0
-    }
-
-    fn tell(&self, written: Written) {
-        if written.is_empty() {
-            return;
-        }
-        let listeners: Vec<_> = self
-            .listeners
-            .lock()
-            .iter()
-            .map(|(_, listener)| Arc::clone(listener))
-            .collect();
-        for listener in listeners {
-            listener(&written);
-        }
-    }
 }
 
 type Batches<'a> = Vec<(&'a Arc<Waiting>, Arc<FlushBatch>)>;
@@ -698,7 +657,6 @@ pub(crate) struct Flushed {
     count: usize,
     /// How many tables had rows waiting.
     tables: usize,
-    written: Written,
     /// Tables whose rows go on waiting, and why.
     refused: Vec<(Arc<str>, VaultError)>,
 }
@@ -779,6 +737,7 @@ impl Drop for Opening {
         if self.check_process().is_err() {
             return;
         }
+        let _work = Work::new();
         // Taken exactly once, here.
         let (readers, writer) = unsafe {
             (ManuallyDrop::take(&mut self.readers), ManuallyDrop::take(&mut self.writer))
@@ -799,6 +758,7 @@ struct Turn<'a> {
     // `None` once a batch keeps the turn.
     entered: Option<Entered>,
     writer: MutexGuard<'a, Writer>,
+    _work: Work,
 }
 
 impl Turn<'_> {
@@ -835,17 +795,15 @@ pub(crate) enum Steps {
 /// The connection for one write, and what is to happen when it is committed or undone.
 pub(crate) struct Writing<'a> {
     conn: &'a Connection,
-    listened_to: bool,
     notes: std::cell::RefCell<Notes>,
 }
 
 impl<'a> Writing<'a> {
-    fn new(opening: &Opening, conn: &'a Connection) -> Self {
-        Self { conn, listened_to: opening.is_listened_to(), notes: Default::default() }
+    fn new(conn: &'a Connection) -> Self {
+        Self { conn, notes: Default::default() }
     }
 
-    /// The row of `key` was written or deleted here: what waits for it now is outdated,
-    /// and who listens hears of it after the commit.
+    /// The row of `key` was written or deleted here: what waits for it now is outdated.
     pub(crate) fn wrote(&self, kv: &Arc<Waiting>, key: &[u8]) {
         let entry = kv
             .cache
@@ -853,12 +811,8 @@ impl<'a> Writing<'a> {
             .unwrap()
             .as_ref()
             .and_then(|cache| cache.map.get(key).cloned());
-        let mut notes = self.notes.borrow_mut();
         if let Some(entry) = entry {
-            notes.overwrite(kv, key.to_vec(), entry);
-        }
-        if self.listened_to {
-            notes.written.push((Arc::clone(&kv.table), key.to_vec()));
+            self.notes.borrow_mut().overwrite(kv, key.to_vec(), entry);
         }
     }
 

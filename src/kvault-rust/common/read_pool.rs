@@ -3,7 +3,6 @@
 use parking_lot::Mutex;
 use rusqlite::{ffi, Connection, OpenFlags};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::opening::{file_key, FileKey};
@@ -25,30 +24,12 @@ pub struct ReadPool {
     path: String,
     file: Option<FileKey>,
     state: Mutex<State>,
-    /// Readers that are being opened or used.
-    lent: AtomicUsize,
 }
 
 /// A reader that was handed out, with the number of its settings.
-pub(crate) struct Reader<'a> {
+pub(crate) struct Reader {
     conn: Connection,
     settings: u64,
-    _lent: Lent<'a>,
-}
-
-struct Lent<'a>(&'a AtomicUsize);
-
-impl<'a> Lent<'a> {
-    fn new(count: &'a AtomicUsize) -> Self {
-        count.fetch_add(1, Ordering::AcqRel);
-        Self(count)
-    }
-}
-
-impl Drop for Lent<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Why a reader could not be had.
@@ -74,7 +55,7 @@ impl ReadPool {
             idle_limit: 8,
             settings: 0,
         };
-        Self { path, file: None, state: Mutex::new(state), lent: AtomicUsize::new(0) }
+        Self { path, file: None, state: Mutex::new(state) }
     }
 
     pub fn configured(mut self, cache_kb: i64, mmap_size: u64, idle_limit: usize) -> Self {
@@ -133,8 +114,7 @@ impl ReadPool {
     }
 
     /// A reader of this file, kept or new.
-    pub(crate) fn take(&self) -> Result<Reader<'_>, NoReader> {
-        let _lent = Lent::new(&self.lent);
+    pub(crate) fn take(&self) -> Result<Reader, NoReader> {
         // Do not hold the pool lock while opening or using a connection.
         let (kept, cache_kb, mmap_size, settings) = {
             let mut state = self.state.lock();
@@ -144,15 +124,13 @@ impl ReadPool {
             (state.idle.pop(), state.cache_kb, state.mmap_size, state.settings)
         };
         let conn = match kept {
-            Some((conn, given)) if given == settings => {
-                return Ok(Reader { conn, settings, _lent })
-            }
+            Some((conn, given)) if given == settings => return Ok(Reader { conn, settings }),
             Some((conn, _)) => conn,
             None => self.connect()?,
         };
         conn.pragma_update(None, "cache_size", -cache_kb)?;
         conn.pragma_update(None, "mmap_size", mmap_size)?;
-        Ok(Reader { conn, settings, _lent })
+        Ok(Reader { conn, settings })
     }
 
     fn connect(&self) -> Result<Connection, NoReader> {
@@ -170,7 +148,7 @@ impl ReadPool {
     /// file could not be reached.
     pub(crate) fn run<T, E>(
         &self,
-        Reader { conn, settings, _lent }: Reader<'_>,
+        Reader { conn, settings }: Reader,
         snapshot: bool,
         operation: impl FnOnce(&Connection) -> Result<T, E>,
     ) -> (Result<T, E>, bool)
@@ -200,7 +178,6 @@ impl ReadPool {
                     .extend(closing.take().map(|conn| (conn, settings)));
             }
         }
-        // Closed, if it is, before it counts as given back.
         drop(closing);
         let result = result.and_then(|value| cleanup.map(|()| value).map_err(E::from));
         (result, lost)
@@ -231,13 +208,8 @@ impl ReadPool {
         (state.idle.len(), bytes)
     }
 
-    /// In a process that was forked: close the readers that came with it, if none was in
-    /// use at that moment.
-    #[cfg(feature = "python")]
+    /// In a process that was forked: close the readers that came with it.
     pub(crate) fn close_inherited(&self) -> bool {
-        if self.lent.load(Ordering::Acquire) > 0 {
-            return false;
-        }
         let Some(mut state) = self.state.try_lock() else {
             return false;
         };
@@ -259,7 +231,6 @@ impl ReadPool {
 }
 
 /// Close `conn` without a checkpoint, and without a look at who else has the file.
-#[cfg(feature = "python")]
 pub(crate) fn close_untouched(conn: Connection) -> bool {
     let setting = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
     conn.set_db_config(setting, true).is_ok() && conn.close().is_ok()
