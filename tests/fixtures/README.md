@@ -7,3 +7,7 @@ It contains the `legacy_kv` table (raw bytes, MessagePack mapping, integer, floa
 Uncompressed SHA-256: `0afe394adfd4e4a34f6e85fd0f61dc6f46ead7341491b7ad56b47fd6878d4637`.
 
 The fixture is a real old-engine file, not a reconstruction with the new writer.
+
+# Values of 1.4.0
+
+`values_1_4_0.json` was written with the released wheel of KohakuVault 1.4.0. `structured` has Python expressions with the MessagePack and the CBOR that `DataPacker` gave for them, `structured_sha256` the digests of longer ones, `whole_numbers_sha256` the digest of every whole number next to a power of two, and `values` what a `KVault` stored, header included.

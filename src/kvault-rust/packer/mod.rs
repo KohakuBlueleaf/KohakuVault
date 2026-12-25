@@ -16,6 +16,7 @@ mod vector_bulk;
 
 // Re-export public types
 pub use primitives::{pack_bytes, pack_string, unpack_bytes, unpack_string, StringEncoding};
+pub(crate) use structured::pack_for_every_release;
 pub use structured::{pack_cbor, pack_messagepack, unpack_cbor, unpack_messagepack};
 pub use vector::{pack_vector, unpack_vector, ElementType};
 

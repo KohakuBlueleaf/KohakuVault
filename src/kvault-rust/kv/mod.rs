@@ -22,6 +22,8 @@ pub mod header;
 mod mapping;
 pub mod native;
 #[cfg(feature = "python")]
+mod number;
+#[cfg(feature = "python")]
 mod ops;
 #[cfg(feature = "python")]
 mod scan;

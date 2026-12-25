@@ -10,13 +10,20 @@
 //!    - int → i64
 //!    - float → f64
 //! 4. str → UTF-8 encode (simple, automatic decode)
-//! 5. dict/list → Try MessagePack, fallback to Pickle if fails
+//! 5. dict/list → MessagePack if every release reads it, else Pickle; without pickles
+//!    MessagePack or CBOR, whichever has a form for all of it
 //! 6. Custom objects → Pickle (last resort)
+//!
+//! Numbers that eight bytes do not tell apart (see `number.rs`) go the way of 5.
 
 use super::header::EncodingType;
-use crate::packer::{DataPacker, ElementType, PackerDType};
+use super::number::Number;
+use crate::packer::{
+    pack_cbor, pack_for_every_release, pack_messagepack, DataPacker, ElementType, PackerDType,
+};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::IntoPyObjectExt;
 
 /// Where a stored value lies, for an error to name it.
 #[derive(Clone, Copy)]
@@ -40,6 +47,28 @@ pub(crate) fn pickle_refused(py: Python<'_>, key: ValueKey<'_>) -> PyErr {
         Ok(error) => PyErr::from_value(error),
         Err(error) => error,
     }
+}
+
+/// Anything shorter can be a number or text.
+const SMALLEST_VECTOR: usize = 9;
+
+/// Whether `data` is an array and nothing else: its type, its shape, and just the bytes that
+/// follow from them. Releases before 1.4.1 have written small ones like this.
+fn is_small_vector(data: &[u8]) -> bool {
+    let [element, dimensions, rest @ ..] = data else {
+        return false;
+    };
+    let Some(element) = ElementType::from_u8(*element) else {
+        return false;
+    };
+    let Some((shape, values)) = rest.split_at_checked(usize::from(*dimensions) * 4) else {
+        return false;
+    };
+    let mut sizes = shape
+        .chunks_exact(4)
+        .map(|size| u64::from(u32::from_le_bytes([size[0], size[1], size[2], size[3]])));
+    let bytes = sizes.try_fold(element.byte_size() as u64, |all, size| all.checked_mul(size));
+    bytes == Some(values.len() as u64)
 }
 
 /// Auto-packer that detects type and serializes accordingly
@@ -68,9 +97,17 @@ impl AutoPacker {
             return Ok((bytes, EncodingType::Raw));
         }
 
-        // Builtin containers cannot override wrapper/numeric protocols.
+        // Builtin types cannot override wrapper/numeric protocols.
         if obj.is_exact_instance_of::<PyDict>() || obj.is_exact_instance_of::<PyList>() {
             return self.serialize_container(py, obj);
+        }
+        if let Ok(real) = obj.downcast_exact::<PyFloat>() {
+            return self.serialize_number(py, Number::Real(real.value()), real);
+        }
+        if let Ok(text) = obj.downcast_exact::<PyString>() {
+            if let Ok(text) = text.to_cow() {
+                return Ok((text.into_owned().into_bytes(), EncodingType::Utf8String));
+            }
         }
 
         // 2. Check if it's a wrapped type (MsgPack, Json, Cbor, Pickle)
@@ -118,17 +155,19 @@ impl AutoPacker {
         }
 
         // 4. Try int → DataPacker i64
-        if let Ok(_val) = obj.extract::<i64>() {
-            let packer = DataPacker { dtype: PackerDType::I64 };
-            let bytes = packer.pack_impl(py, obj)?;
-            return Ok((bytes, EncodingType::DataPacker));
+        if let Ok(whole) = obj.extract::<i64>() {
+            return self.serialize_number(py, Number::Whole(whole), whole);
+        }
+        if let Ok(whole) = obj.extract::<u64>() {
+            return self.serialize_container(py, whole.into_pyobject(py)?.as_any());
+        }
+        if obj.is_instance_of::<PyInt>() {
+            return self.serialize_container(py, obj);
         }
 
         // 5. Try float → DataPacker f64
-        if let Ok(_val) = obj.extract::<f64>() {
-            let packer = DataPacker { dtype: PackerDType::F64 };
-            let bytes = packer.pack_impl(py, obj)?;
-            return Ok((bytes, EncodingType::DataPacker));
+        if let Ok(real) = obj.extract::<f64>() {
+            return self.serialize_number(py, Number::Real(real), real);
         }
 
         // 6. Try str → UTF-8 encode (simple, always decodable)
@@ -155,22 +194,42 @@ impl AutoPacker {
         ))
     }
 
+    fn serialize_number<'py>(
+        &self,
+        py: Python<'py>,
+        number: Number,
+        value: impl IntoPyObject<'py, Error: Into<PyErr>>,
+    ) -> PyResult<(Vec<u8>, EncodingType)> {
+        match number.bytes() {
+            Some(bytes) => Ok((bytes.to_vec(), EncodingType::DataPacker)),
+            None => self.serialize_container(py, &value.into_bound_py_any(py)?),
+        }
+    }
+
+    /// Releases before 1.4.1 read pickles, and no MessagePack with bytes or with keys that
+    /// are not text.
     fn serialize_container(
         &self,
         py: Python<'_>,
         obj: &Bound<'_, PyAny>,
     ) -> PyResult<(Vec<u8>, EncodingType)> {
-        let packer = DataPacker { dtype: PackerDType::MessagePack { fixed_size: None } };
-        if let Ok(bytes) = packer.pack_impl(py, obj) {
+        if let Ok(bytes) = pack_for_every_release(obj) {
             return Ok((bytes, EncodingType::MessagePack));
         }
         if self.use_pickle_fallback {
             let pickled = py.import("pickle")?.call_method1("dumps", (obj,))?;
             return Ok((pickled.extract()?, EncodingType::Pickle));
         }
-        Err(pyo3::exceptions::PyTypeError::new_err(
-            "Cannot serialize dict/list: MessagePack failed and pickle disabled",
-        ))
+        if let Ok(bytes) = pack_messagepack(obj) {
+            return Ok((bytes, EncodingType::MessagePack));
+        }
+        match pack_cbor(obj, None) {
+            Ok(bytes) => Ok((bytes, EncodingType::Cbor)),
+            Err(error) => Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "Cannot auto-pack object with pickle disabled: {}",
+                error.value(py)
+            ))),
+        }
     }
 
     /// Serialize numpy array to DataPacker vec:* format
@@ -220,8 +279,11 @@ impl AutoPacker {
         };
         let packer = DataPacker { dtype };
 
-        // Pack the array
-        let bytes = packer.pack_impl(py, obj)?;
+        // Pack the array; every release reads it by the shape in it, and leaves out the rest
+        let mut bytes = packer.pack_impl(py, obj)?;
+        if bytes.len() < SMALLEST_VECTOR {
+            bytes.resize(SMALLEST_VECTOR, 0);
+        }
 
         Ok((bytes, EncodingType::DataPacker))
     }
@@ -248,31 +310,19 @@ impl AutoPacker {
                 }
 
                 // Primitives are exactly 8 bytes (i64, f64)
-                // Try both and use heuristic to choose
-                if data.len() == 8 {
-                    let bytes_array: [u8; 8] = data.try_into().unwrap();
-
-                    // Try as f64
-                    let as_f64 = f64::from_le_bytes(bytes_array);
-                    // Try as i64
-                    let as_i64 = i64::from_le_bytes(bytes_array);
-
-                    // Heuristic: if f64 interpretation is finite and has decimal part, prefer f64
-                    // Otherwise prefer i64
-                    if as_f64.is_finite() && as_f64.fract().abs() > 1e-9 {
-                        return Ok(as_f64.into_pyobject(py).unwrap().into_any().unbind());
-                    } else if as_i64.abs() < 1_000_000_000_000 {
-                        // Reasonable int range
-                        return Ok(as_i64.into_pyobject(py).unwrap().into_any().unbind());
-                    } else {
-                        // Large number - could be float stored as int bits
-                        return Ok(as_f64.into_pyobject(py).unwrap().into_any().unbind());
+                let small_vector = data.len() < SMALLEST_VECTOR && is_small_vector(data);
+                if let Ok(bytes) = <[u8; 8]>::try_from(data) {
+                    match Number::read(bytes) {
+                        number if small_vector && !number.is_small() => {}
+                        Number::Whole(whole) => return whole.into_py_any(py),
+                        Number::Real(real) => return real.into_py_any(py),
                     }
                 }
 
-                // Vectors have type byte (0x01-0x0A) and are always longer than 8 bytes
-                // Minimum vector size: type(1) + data(>8 bytes) OR type(1) + ndim(1) + shape(4+) + data
-                if data.len() > 8 && ElementType::from_u8(data[0]).is_some() {
+                // Vectors have type byte (0x01-0x0A)
+                if small_vector
+                    || data.len() >= SMALLEST_VECTOR && ElementType::from_u8(data[0]).is_some()
+                {
                     let elem_type = ElementType::from_u8(data[0]).unwrap();
                     if let Ok(obj) = crate::packer::unpack_vector(py, data, 0, None, elem_type) {
                         return Ok(obj);
