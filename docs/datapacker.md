@@ -75,6 +75,20 @@ packer.pack({"id": "oops"})  # raises ValueError
 
 Schemas are cached by MD5 hash, so reusing the same schema in multiple packers is cheap.
 
+## What MessagePack and CBOR hold
+
+| Python | MessagePack | CBOR | Read back as |
+|---|---|---|---|
+| `None`, `bool`, `str`, `float` with NaN and infinities | yes | yes | the same |
+| `int` | -2**63 to 2**64 - 1 | any size | the same |
+| `bytes`, `bytearray` | yes | yes | `bytes` |
+| `list`, `tuple`, `set`, other sequences | yes | yes | `list` |
+| `dict`, other mappings | yes | yes | `dict` |
+
+If all keys of a dict are text they are written in the order of their text, so equal dicts have equal bytes; otherwise in the order of the dict. A tuple may be a key, and comes back as one. Lists and dicts may lie in each other 1023 times in MessagePack and 256 times in CBOR. Anything else raises `ValueError`, and so do, when reading, extension types of MessagePack and tags of CBOR other than those of large whole numbers.
+
+A packer with a JSON Schema takes values of JSON only: text as keys and no bytes.
+
 ## Auto-Pack Integration
 
 `KVault.enable_auto_pack()` instantiates `DataPacker` internally to serialize numpy arrays (`vec:*`), ints (`i64`), floats (`f64`), strings, and structured data. Wrappers (`MsgPack`, `Json`, `Cbor`, `Pickle`) are optional—they set `encoding_name` to override the automatic choice when you need a specific format.

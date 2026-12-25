@@ -30,9 +30,9 @@ Auto-pack is implemented in Rust (`kv/autopacker.rs`) and follows this priority:
 1. `bytes` → stored as-is, no header.
 2. Explicit wrappers (`MsgPack`, `Json`, `Cbor`, `Pickle`) → force a particular encoding when you need it.
 3. NumPy arrays → `vec:*` DataPacker dtype.
-4. Integers/floats → `i64`/`f64` DataPacker dtype.
+4. Integers/floats → `i64`/`f64` DataPacker dtype. Eight bytes do not say which of the two they are, so numbers that could be mistaken (whole ones from 10**12 on, zero as a float) go the way of 6.
 5. `str` → UTF-8.
-6. dict/list → MessagePack with optional Pickle fallback.
+6. dict/list → MessagePack. What releases before 1.4.1 cannot read in it (bytes, keys that are not text) → Pickle; with `use_pickle=False` MessagePack all the same, or CBOR for whole numbers beyond 64 bits.
 7. Everything else → Pickle if enabled.
 
 The resulting blob may include a 10-byte header (`|0x89 0x4B|version|encoding|flags|reserved|0x56 0x4B|`) so reads can auto-detect encoding. You control behaviour with:

@@ -27,6 +27,7 @@ with Vault("session.db") as vault:
 | Situation | What happens |
 |---|---|
 | Different cache or mmap sizes for one file | The largest counts. |
+| One asks for `synchronous="full"` | It counts for all of them, see [Power failures](#power-failures). |
 | `read_only=True`, or `enable_wal=False` | Shared only with handles that ask for the same. |
 | `file:` addresses and `":memory:"` | Never shared. Tables of a memory database belong together only through one `Vault`. |
 | One table is closed | Its waiting rows are written; the file stays open for the others. |
@@ -61,7 +62,7 @@ With `mmap_size` SQLite reads pages of the file through memory that maps it, whi
 
 ## Batches
 
-Everything written inside `with vault.batch():` is committed together at the end of the block. If the block raises, nothing of it remains and the exception comes out unchanged. After a killed process all of it is there or none of it. After a power cut the last commits may be missing, each of them as a whole (`synchronous=NORMAL`).
+Everything written inside `with vault.batch():` is committed together at the end of the block. If the block raises, nothing of it remains and the exception comes out unchanged. After a killed process all of it is there or none of it. After a power failure the last commits may be missing, each of them as a whole, unless the file was opened with [`synchronous="full"`](#power-failures).
 
 - **Who belongs to it.** Every handle of that file, used by the thread (and the asyncio or trio task) that opened the batch, also a `KVault(path)` of another part of the program. Their reads see what the batch has written.
 - **Another thread** reads the state before the batch without waiting. Its writes wait for the end, at most `busy_seconds` (5), then raise `DatabaseBusy`.
@@ -77,6 +78,23 @@ Everything written inside `with vault.batch():` is committed together at the end
 - `KVault.optimize()` and `checkpoint()` cannot run inside a batch.
 
 `with vault.batch() as batch:` gives the batch itself; `batch.commit()` commits before the end of the block, and what follows in it is written by itself. A batch object can be entered again, each block being a batch of its own. Values that a `put_file()` streams in hold the writer as long as data comes; others wait for it and give up after 30 seconds without a chunk.
+
+## Power failures
+
+```python
+vault = Vault("ledger.db", synchronous="full")      # also KVault, ColumnVault, TextVault, VectorKVault
+```
+
+| `synchronous` | After a power failure or a crash of the system |
+|---|---|
+| `"normal"` (default) | The file is whole. The last commits can be missing. |
+| `"full"` | The file is whole, and every commit that has returned is in it. |
+
+A program that crashes or is killed loses no commit with either. `"full"` makes every commit wait until the drive has it, which takes from a fraction of a millisecond to some ten milliseconds each; `batch()` and `enable_cache()` make one commit out of many. Rows that wait in a cache are in no commit yet, so call `flush()` for those that must not be lost.
+
+Tables of one file share one connection, and a commit is one for all of them. So the setting belongs to the file for as long as the process has it open: when one handle asks for `"full"`, every commit from then on is made like that, of the other tables too, and a batch that is open at that moment is covered. It ends when the last handle of the file is closed. `synchronous` of each object says what counts now. Other programs choose for their own commits. Handles that do not share an opening (`read_only=True`, `enable_wal=False`, `file:` addresses) do not share this either.
+
+Whether a drive keeps what it has reported as written is up to the drive.
 
 ## Rows that wait
 
@@ -106,4 +124,4 @@ Releases before 1.4 answer such a value with `Unsupported header version: 2`. Wi
 
 ## In Rust
 
-The pure-Rust `KVault`, `TextVault` and `ColumnVault` of the crate keep a connection of their own each; sharing and batches are part of the Python package.
+The pure-Rust `KVault`, `TextVault` and `ColumnVault` of the crate keep a connection of their own each; sharing and batches are part of the Python package. `KVaultOptions::synchronous(Synchronous::Full)` and `with_synchronous()` of the other two make commits survive a [power failure](#power-failures).

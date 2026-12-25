@@ -71,7 +71,7 @@ Pages use fresh snapshots, not one pinned iterator-wide snapshot. Column iterato
 
 Use context managers or explicit `close()`. Column closure flushes pending data, waits for native operations, and closes pooled/primary connections. KV/vector closure releases their native handles. Avoid retaining unused writer handles or long-lived read transactions.
 
-WAL with `synchronous=NORMAL` remains the performance-oriented default. Atomic commit is not a guarantee that every acknowledged transaction survives sudden power loss. Journaling has not been disabled to obtain benchmark results. Column `checkpoint()` reports `(busy, log_frames, checkpointed_frames)`; committing and checkpointing are distinct.
+WAL with `synchronous=NORMAL` is the performance-oriented default. Atomic commit is not a guarantee that every acknowledged transaction survives sudden power loss; [`synchronous="full"`](vault.md#power-failures) is. Journaling has not been disabled to obtain benchmark results. Column `checkpoint()` reports `(busy, log_frames, checkpointed_frames)`; committing and checkpointing are distinct.
 
 ## Validation and measurements
 

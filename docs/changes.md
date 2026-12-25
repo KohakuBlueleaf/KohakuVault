@@ -8,6 +8,18 @@
 
 WAL and `synchronous=NORMAL` remain unchanged. Buffered acceptance, committed visibility and power-loss durability are different guarantees. Do not copy a live main database file without its committed WAL state; use a consistent backup.
 
+## New in 1.4.1
+
+- **MessagePack and CBOR hold bytes, keys that are not text, NaN and the infinities**, in `DataPacker`, `msgpack` and `cbor` columns, `MsgPack()` and `Cbor()`; CBOR also whole numbers of any size. Python objects are converted directly, not by way of JSON values, which is up to six times as fast. All other bytes are those of 1.4.0. See [What MessagePack and CBOR hold](datapacker.md#what-messagepack-and-cbor-hold).
+- **`synchronous="full"`** for `Vault`, `KVault`, `ColumnVault`, `TextVault` and `VectorKVault`, and on the Rust side: a commit that has returned survives a power failure. The default stays `"normal"`. See [Power failures](vault.md#power-failures).
+- **Plain numbers and small arrays come back from a `KVault` as what they were.** Whole numbers from 10**12 on came back as floats, `0.0` as `0`, `-0.0` as `-9223372036854775808`, and arrays of up to eight stored bytes (an empty one, a single `float32` scalar, two `uint8`) as text or a number.
+- `ColumnVault.ensure()` of one name by several threads at once gives all of them the same column. `create_column()` of a name that is there says so in its `RuntimeError`.
+- Packing a list or dict that holds itself, or more than 1023 (CBOR: 256) in each other, raises `ValueError`; those could be written, or ended the process, but never be read.
+
+**Files.** Nothing changes in a file that 1.4.1 opens, and 1.4.0 reads what 1.4.1 writes with automatic packing and its defaults: a dict or list with bytes or with keys that are not text goes on being stored as a pickle, because no earlier release can read it as MessagePack. With `use_pickle=False`, where such values were refused, they are stored as MessagePack, or as CBOR when a whole number is beyond 64 bits; earlier releases raise an error for these and for bytes in `MsgPack()`, `Cbor()` and columns. They read NaN in a dict as `None`, as before.
+
+**Numbers in files of earlier releases.** They do not say whether they are whole. 1.4.1 reads them as whole up to 2**52 either side of zero, which covers times in milli- and microseconds; larger ones, such as times in nanoseconds, still come back as floats until they are written anew. A real number closer to zero than 2.2e-308 is taken for a whole one.
+
 ## New in 1.4.0
 
 - **Handles of one file in one process share one opening** (writer connection, readers, page cache), without a change to the program. Ten tables of one file hold the handles and the memory of one. See [One File, Many Tables](vault.md#sharing-one-opening) for when they do not share.
