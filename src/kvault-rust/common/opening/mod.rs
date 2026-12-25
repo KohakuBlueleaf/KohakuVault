@@ -9,6 +9,7 @@
 
 mod batch;
 mod gate;
+mod groups;
 mod identity;
 mod registry;
 
@@ -27,16 +28,19 @@ use rusqlite::Connection;
 pub(crate) use batch::OpenBatch;
 #[cfg(feature = "python")]
 pub(crate) use gate::tell_tasks_apart;
+#[cfg(feature = "python")]
+pub(crate) use groups::OpenGroup;
 pub(crate) use identity::{file_key, FileKey};
 #[cfg(feature = "python")]
 pub(crate) use registry::{hold_registry, release_registry};
 
 use self::batch::{Batch, Notes};
 use self::gate::{Entered, Gate};
+use self::groups::Groups;
 use self::registry::names_a_file;
 use super::read_pool::{last_code, out_of_reach, NoReader, ReadPool};
 use super::{open_connection, open_readonly_connection, reader_pool, VaultError};
-use crate::kv::cache::{Entry, Waiting};
+use crate::kv::cache::{Entry, KvCache, Waiting};
 
 const STATEMENTS_KEPT: usize = 128;
 /// How long a table waits for somebody else unless it is told otherwise.
@@ -127,6 +131,7 @@ pub(crate) struct Opening {
     /// What the open batch did so far.
     notes: Mutex<Notes>,
     kvs: Mutex<Vec<Weak<Waiting>>>,
+    groups: Groups,
     listeners: Mutex<Vec<(u64, Listener)>>,
     listening: AtomicUsize,
     numbers: AtomicU64,
@@ -172,6 +177,7 @@ impl Opening {
             wanted: Mutex::new(wish.sizes),
             notes: Mutex::new(Notes::default()),
             kvs: Mutex::new(Vec::new()),
+            groups: Groups::default(),
             listeners: Mutex::new(Vec::new()),
             listening: AtomicUsize::new(0),
             numbers: AtomicU64::new(1),
@@ -466,7 +472,8 @@ impl Opening {
     /// Write what waits in `kvs` with one commit, and tell how many entries that were.
     ///
     /// When it fails everything goes on waiting. A locked table is left out, or with
-    /// `required` an error.
+    /// `required` an error. Rows of a group that has not ended are left out, but written
+    /// with `required`.
     pub(crate) fn flush(
         &self,
         patience: Duration,
@@ -500,18 +507,33 @@ impl Opening {
         required: bool,
     ) -> Result<(usize, Written), VaultError> {
         let mut batches = Vec::new();
-        for kv in kvs {
-            let mut cache = kv.cache.lock().unwrap();
-            if kv.is_locked() {
-                if required && cache.as_ref().is_some_and(|cache| !cache.is_empty()) {
-                    drop(cache);
-                    finish_flushes(batches, false);
-                    return Err(VaultError::Cache("cannot flush a locked nonempty cache".into()));
-                }
-                continue;
+        {
+            // All at once: what a thread put into one table and then into another is
+            // never written without the first.
+            let mut caches: Vec<_> = kvs
+                .iter()
+                .map(|kv| (kv, kv.cache.lock().unwrap()))
+                .collect();
+            let waits = |cache: &Option<KvCache>| cache.as_ref().is_some_and(|c| !c.is_empty());
+            if required
+                && caches
+                    .iter()
+                    .any(|(kv, cache)| kv.is_locked() && waits(cache))
+            {
+                return Err(VaultError::Cache("cannot flush a locked nonempty cache".into()));
             }
-            if let Some(batch) = cache.as_mut().and_then(|cache| cache.begin_flush()) {
-                batches.push((kv, batch));
+            let open = if required {
+                Default::default()
+            } else {
+                self.groups.open()
+            };
+            for (kv, cache) in &mut caches {
+                if kv.is_locked() {
+                    continue;
+                }
+                if let Some(batch) = cache.as_mut().and_then(|cache| cache.begin_flush(&open)) {
+                    batches.push((*kv, batch));
+                }
             }
         }
         if batches.is_empty() {

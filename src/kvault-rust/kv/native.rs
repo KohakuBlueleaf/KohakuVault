@@ -227,7 +227,9 @@ impl KVault {
         let conn = conn_guard.as_mut().ok_or(VaultError::Closed)?;
         let batch = {
             let mut cache_guard = self.cache.lock().unwrap();
-            cache_guard.as_mut().and_then(KvCache::begin_flush)
+            cache_guard
+                .as_mut()
+                .and_then(|cache| cache.begin_flush(&Default::default()))
         };
         let Some(batch) = batch else {
             return Ok(0);

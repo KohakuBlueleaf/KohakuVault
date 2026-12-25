@@ -138,6 +138,11 @@ impl Opening {
         if self.is_read_only() {
             return Err(VaultError::ReadOnly(self.path.clone()));
         }
+        if self.group_now().is_some() {
+            return Err(VaultError::Invalid(
+                "rows that wait are being put together here; end that before a batch".into(),
+            ));
+        }
         let mut turn = self.turn(patience)?;
         if turn.entered == Some(Entered::InBatch) {
             turn.check_batch()?;
@@ -181,8 +186,8 @@ impl Opening {
             return error.into();
         }
         VaultError::BusyElsewhere(format!(
-            "{} is busy: another program, or another opening of the file in this one, has it \
-             locked and did not let go within {} seconds",
+            "{} is busy: database is locked by another program, or by another opening of the \
+             file in this one, which did not let go within {} seconds",
             self.path,
             patience.as_secs_f64()
         ))

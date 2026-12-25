@@ -2,7 +2,7 @@
 
 import os
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, ContextManager, Dict, Iterable, List, Optional
 
 from . import errors as E
 from ._kvault import _Vault
@@ -205,12 +205,27 @@ class Vault:
             if not table.closed:
                 table._enable_shared_cache(cap_bytes, flush_threshold)
 
-    def flush(self) -> int:
+    def flush(self, tables: Optional[Iterable[str]] = None) -> int:
         """Write all that waits with one commit, and return how many entries that were.
 
-        When it fails everything goes on waiting, and may be flushed again.
+        When it fails everything goes on waiting, and may be flushed again. With
+        ``tables`` only what waits in these is written.
         """
-        return _mapped(self._native.flush)
+        return _mapped(self._native.flush, None if tables is None else list(tables))
+
+    def together(self) -> ContextManager[None]:
+        """Have the rows that this thread lets wait inside written by one commit.
+
+        Until the block ends every flush leaves them out, also one of another thread,
+        whose own rows are written meanwhile. They are written by the first flush after
+        it, and also when the block raised: this is no batch, nothing is taken back.
+        A block inside another one belongs to it.
+        """
+        return _mapped(self._native.group, False)
+
+    def apart(self) -> ContextManager[None]:
+        """Inside ``together()``: have what is written here not wait for the rest."""
+        return _mapped(self._native.group, True)
 
     def waiting(self) -> Dict[str, List[bytes]]:
         """The keys whose rows or deletions wait, for each table that has any."""

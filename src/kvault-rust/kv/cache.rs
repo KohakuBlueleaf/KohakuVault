@@ -2,7 +2,7 @@
 
 #![cfg_attr(not(feature = "python"), allow(dead_code))]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,8 @@ pub(crate) struct KvCache {
     // Kept ordered so each scan copies only its requested page of references.
     pub(crate) map: CacheMap,
     pending_bytes: usize,
+    /// The group of each entry that was put in within one.
+    grouped: HashMap<Vec<u8>, u64>,
     inflight: Option<Arc<FlushBatch>>,
     cap_bytes: usize,
     flush_threshold: usize,
@@ -134,6 +136,7 @@ impl KvCache {
         Self {
             map: BTreeMap::new(),
             pending_bytes: 0,
+            grouped: HashMap::new(),
             inflight: None,
             cap_bytes,
             flush_threshold,
@@ -158,11 +161,16 @@ impl KvCache {
     }
 
     pub(crate) fn insert(&mut self, key: &[u8], value: &SharedValue) -> Result<(), CacheError> {
-        self.admit(key, Some(Arc::clone(value)))
+        self.admit(key, Some(Arc::clone(value)), None)
     }
 
-    /// Take in a value, or with `None` a deletion.
-    pub(crate) fn admit(&mut self, key: &[u8], entry: Entry) -> Result<(), CacheError> {
+    /// Take in a value, or with `None` a deletion, for the open `group` if any.
+    pub(crate) fn admit(
+        &mut self,
+        key: &[u8],
+        entry: Entry,
+        group: Option<u64>,
+    ) -> Result<(), CacheError> {
         let size = size_of(key, &entry);
         if size > self.cap_bytes {
             return Err(CacheError::ValueTooLarge);
@@ -174,7 +182,21 @@ impl KvCache {
         }
         self.pending_bytes = self.pending_bytes - replaced + size;
         self.map.insert(key.to_vec(), entry);
+        match group {
+            Some(group) => {
+                self.grouped.insert(key.to_vec(), group);
+            }
+            None if self.grouped.is_empty() => {}
+            None => {
+                self.grouped.remove(key);
+            }
+        }
         Ok(())
+    }
+
+    /// Whether an entry was put in within a group, which may have ended since.
+    pub(crate) fn has_grouped(&self) -> bool {
+        !self.grouped.is_empty()
     }
 
     /// What waits for `key`; `None` when nothing does.
@@ -188,11 +210,13 @@ impl KvCache {
     pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.map.remove(key)?;
         self.pending_bytes -= size_of(key, &entry);
+        self.grouped.remove(key);
         Some(entry)
     }
 
     pub(crate) fn take_pending(&mut self) -> CacheMap {
         self.pending_bytes = 0;
+        self.grouped.clear();
         std::mem::take(&mut self.map)
     }
 
@@ -263,16 +287,25 @@ impl KvCache {
         page
     }
 
+    /// Take out what is to be written now: all but the entries of `open` groups.
     // The caller must hold the writer connection until finish_flush completes.
-    pub(crate) fn begin_flush(&mut self) -> Option<Arc<FlushBatch>> {
+    pub(crate) fn begin_flush(&mut self, open: &HashSet<u64>) -> Option<Arc<FlushBatch>> {
         debug_assert!(self.inflight.is_none());
-        if self.map.is_empty() {
+        self.grouped.retain(|_, group| open.contains(group));
+        let mut map = std::mem::take(&mut self.map);
+        let mut bytes = std::mem::take(&mut self.pending_bytes);
+        for key in self.grouped.keys() {
+            if let Some((key, entry)) = map.remove_entry(key) {
+                let size = size_of(&key, &entry);
+                bytes -= size;
+                self.pending_bytes += size;
+                self.map.insert(key, entry);
+            }
+        }
+        if map.is_empty() {
             return None;
         }
-        let batch = Arc::new(FlushBatch {
-            map: std::mem::take(&mut self.map),
-            bytes: std::mem::take(&mut self.pending_bytes),
-        });
+        let batch = Arc::new(FlushBatch { map, bytes });
         self.inflight = Some(Arc::clone(&batch));
         Some(batch)
     }
@@ -378,7 +411,7 @@ mod tests {
         cache
             .insert(b"key2", &Arc::new(b"value2".to_vec()))
             .unwrap();
-        let batch = cache.begin_flush().unwrap();
+        let batch = cache.begin_flush(&HashSet::new()).unwrap();
         assert_eq!(batch.map.len(), 2);
         assert_eq!(cache.stats(), (0, 2, 20));
         assert_eq!(cache.look(b"key1").unwrap().unwrap().as_slice(), b"value1");
@@ -392,8 +425,8 @@ mod tests {
     fn failed_batch_preserves_newest_and_counts_inflight() {
         let mut cache = KvCache::new(100, 100);
         cache.insert(b"k", &Arc::new(vec![0; 40])).unwrap();
-        cache.admit(b"gone", None).unwrap();
-        drop(cache.begin_flush());
+        cache.admit(b"gone", None, None).unwrap();
+        drop(cache.begin_flush(&HashSet::new()));
         cache.insert(b"k", &Arc::new(vec![1; 40])).unwrap();
         assert_eq!(cache.stats(), (1, 2, 86));
         assert!(matches!(
@@ -418,12 +451,12 @@ mod tests {
         }
         for number in 0..60u8 {
             match number % 7 {
-                0..=3 => cache.admit(&[number], None).unwrap(),
+                0..=3 => cache.admit(&[number], None, None).unwrap(),
                 4 => cache.insert(&[number], &Arc::new(vec![2])).unwrap(),
                 _ => {}
             }
             if number == 30 {
-                cache.begin_flush();
+                cache.begin_flush(&HashSet::new());
             }
         }
         let mut expected = file.clone();

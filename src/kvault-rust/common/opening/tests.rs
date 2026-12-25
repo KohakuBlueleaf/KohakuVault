@@ -135,7 +135,7 @@ fn a_flush_is_one_commit_for_all_tables_or_none() {
             .unwrap()
             .as_mut()
             .unwrap()
-            .admit(key, entry)
+            .admit(key, entry, opening.group_now())
             .unwrap();
     };
     admit(&a, b"1", Some(Arc::new(vec![1])));
@@ -154,6 +154,41 @@ fn a_flush_is_one_commit_for_all_tables_or_none() {
     assert_eq!(opening.flush(SHORT, &opening.kvs(), false).unwrap(), 2);
     assert_eq!((count(&opening, "a"), count(&opening, "b")), (1, 0));
     assert!(a.is_empty() && b.is_empty());
+}
+
+#[test]
+fn a_group_is_written_after_its_end_and_others_before() {
+    let folder = Folder::new("group");
+    let opening = Opening::join(&folder.file("a.db"), Wish::plain(false)).unwrap();
+    let (a, b) = (table(&opening, "a"), table(&opening, "b"));
+    for kv in [&a, &b] {
+        *kv.cache.lock().unwrap() = Some(KvCache::new(1000, 1000));
+    }
+    let admit = |kv: &Waiting, key: &[u8]| {
+        let mut cache = kv.cache.lock().unwrap();
+        let (group, value) = (opening.group_now(), Some(Arc::new(vec![1])));
+        cache.as_mut().unwrap().admit(key, value, group).unwrap();
+    };
+    let group = opening.begin_group(false);
+    admit(&a, b"1");
+    let within = opening.begin_group(false);
+    admit(&b, b"1");
+    drop(within);
+    let apart = opening.begin_group(true);
+    admit(&b, b"apart");
+    drop(apart);
+    assert!(opening.begin_batch(SHORT, "me".into(), true).is_err());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            admit(&a, b"other");
+            assert_eq!(opening.flush(SHORT, &opening.kvs(), false).unwrap(), 2);
+        });
+    });
+    assert_eq!((count(&opening, "a"), count(&opening, "b")), (1, 1));
+    assert_eq!(opening.flush(SHORT, &opening.kvs(), false).unwrap(), 0);
+    drop(group);
+    assert_eq!(opening.flush(SHORT, &opening.kvs(), false).unwrap(), 2);
+    assert_eq!((count(&opening, "a"), count(&opening, "b")), (2, 2));
 }
 
 #[test]

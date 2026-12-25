@@ -648,6 +648,8 @@ impl _KVault {
         if opening.in_batch() {
             return Ok(false);
         }
+        // Asked before any lock is taken, because it can run Python.
+        let group = opening.group_now();
         // Retry cache admission if another writer fills it during a flush.
         loop {
             let mutation = self.mutation_gate.read().unwrap();
@@ -659,7 +661,7 @@ impl _KVault {
             if entry.is_none() && !cache.deletions {
                 return Ok(false);
             }
-            let admitted = cache.admit(key, entry.clone());
+            let admitted = cache.admit(key, entry.clone(), group);
             let flush = cache.should_flush();
             drop(guard);
             drop(mutation);
@@ -676,7 +678,16 @@ impl _KVault {
                             "cache is full while flushing is locked".into(),
                         ));
                     }
-                    self.flush_cache_native()?;
+                    let written = self.flush_cache_native()?;
+                    let grouped = || {
+                        let cache = self.waiting.cache.lock().unwrap();
+                        cache.as_ref().is_some_and(KvCache::has_grouped)
+                    };
+                    if written == 0 && grouped() {
+                        return Err(VaultError::Cache(
+                            "cache is full of rows that are being put together".into(),
+                        ));
+                    }
                 }
             }
         }

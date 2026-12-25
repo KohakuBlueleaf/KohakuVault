@@ -12,6 +12,7 @@ WAL and `synchronous=NORMAL` remain unchanged. Buffered acceptance, committed vi
 
 - **Handles of one file in one process share one opening** (writer connection, readers, page cache), without a change to the program. Ten tables of one file hold the handles and the memory of one. See [One File, Many Tables](vault.md#sharing-one-opening) for when they do not share.
 - **`Vault(path)`** hands out the tables of a file, and **`with vault.batch():`** writes into several of them as one: all of it or nothing, also after a killed process.
+- **`Vault.enable_cache()`** lets rows and deletions of all key-value tables wait for one common commit; `with vault.together():` keeps rows that belong together in the same commit without holding up anybody. See [Rows that wait](vault.md#rows-that-wait).
 - `DatabaseBusy.holder` names thread, task and line of a batch in the way. `BatchFailed` is new: nothing of the batch was written.
 - **Chinese, Japanese and Korean text is found by any part of it** in new `TextVault` tables. Existing tables keep their way of breaking text into words; `TextVault.words` says which it is. See [Chinese, Japanese, Korean](textvault.md#chinese-japanese-korean).
 - **`compress=True`** stores the values of a table compressed. Off by default. See [Compressed values](vault.md#compressed-values).

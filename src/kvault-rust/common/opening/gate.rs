@@ -34,7 +34,7 @@ pub(crate) fn tell_tasks_apart(task_now: fn() -> u64) {
     let _ = TASK_NOW.set(task_now);
 }
 
-fn this_task() -> u64 {
+pub(super) fn this_task() -> u64 {
     TASK_NOW.get().map_or(0, |task_now| task_now())
 }
 

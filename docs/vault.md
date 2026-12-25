@@ -66,6 +66,23 @@ vault.flush()          # one commit for all key-value tables; returns the number
 
 `Vault.enable_cache()` lets writes and deletions of all key-value tables wait together and commits them together. If that commit is refused everything goes on waiting and stays readable. A process that ends without `flush()` or `close()` loses what waits.
 
+A flush takes the rows of all tables at one moment: a row that a thread wrote after another one is never in the file without it. `vault.flush(["events"])` writes only the named tables.
+
+```python
+with vault.together():
+    events["3"] = {"kind": "note"}
+    state["last"] = 3
+```
+
+No flush, also none of another thread, takes only a part of what is written in a `together()` block. Until the block ends every flush leaves these rows out and writes those of others; the first flush after it writes them with one commit. The block takes no lock, so nobody waits for it, and it takes nothing back: when it raises, what was written goes on waiting. Inside it `vault.apart()` lets single rows go ahead of the rest. A batch cannot begin inside it, `close()` writes the rows of an open block too, and a block with more than `cap_bytes` in one table raises.
+
+| | `batch()` | `together()` |
+|---|---|---|
+| Written | at the end of the block | by the next flush after the block |
+| Other threads that write | wait | go on |
+| An exception in the block | takes everything back | keeps what was written |
+| Tables | all kinds | key-value tables with a cache |
+
 `vault.close(discard=True)` gives up what waits and writes nothing more, for a drive that is gone.
 
 ## Being told of commits

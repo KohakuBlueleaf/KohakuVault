@@ -38,6 +38,8 @@ impl _KVault {
         let data = Arc::new(self.values.pack_bytes_like(py, value)?);
         let opening = self.opening()?;
 
+        let group = opening.group_now();
+
         // Avoid a GIL round trip for uncontended memory-only cache admission.
         let admitted = match self.mutation_gate.try_read() {
             Ok(_mutation) if !opening.in_batch() => {
@@ -45,7 +47,7 @@ impl _KVault {
                 self.waiting.cache.try_lock().ok().and_then(|mut guard| {
                     let cache = guard.as_mut()?;
                     cache
-                        .insert(&key, &data)
+                        .admit(&key, Some(Arc::clone(&data)), group)
                         .ok()
                         .map(|()| cache.should_flush())
                 })

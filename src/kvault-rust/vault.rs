@@ -8,7 +8,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::common::opening::{Mode, OpenBatch, Opening, Sizes, Wish, Written, PATIENCE};
+use crate::common::opening::{Mode, OpenBatch, OpenGroup, Opening, Sizes, Wish, Written, PATIENCE};
 use crate::common::{checkpoint_wal, VaultError};
 use crate::kv::cache::KvCache;
 
@@ -137,10 +137,25 @@ impl _Vault {
         Ok(self.opening()?.in_batch())
     }
 
-    /// Write what waits in all kv tables with one commit, and count it.
-    fn flush(&self, py: Python<'_>) -> PyResult<usize> {
+    /// Write what waits in all kv tables, or in those of `tables`, with one commit, and
+    /// count it.
+    #[pyo3(signature = (tables=None))]
+    fn flush(&self, py: Python<'_>, tables: Option<Vec<String>>) -> PyResult<usize> {
         let opening = self.opening()?;
-        Ok(py.allow_threads(|| opening.flush(self.patience, &opening.kvs(), false))?)
+        let mut kvs = opening.kvs();
+        if let Some(tables) = tables {
+            kvs.retain(|kv| {
+                tables
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&kv.table))
+            });
+        }
+        Ok(py.allow_threads(|| opening.flush(self.patience, &kvs, false))?)
+    }
+
+    /// A block whose waiting rows are written together, or with `apart` by themselves.
+    fn group(&self, apart: bool) -> PyResult<_Group> {
+        Ok(_Group { opening: Mutex::new(Some(self.opening()?)), apart, open: Mutex::new(None) })
     }
 
     /// The keys that wait for their commit, for each kv table that has any.
@@ -232,8 +247,39 @@ impl _Batch {
     }
 }
 
+#[pyclass]
+pub struct _Group {
+    opening: Mutex<Option<Arc<Opening>>>,
+    apart: bool,
+    open: Mutex<Option<OpenGroup>>,
+}
+
+#[pymethods]
+impl _Group {
+    fn __enter__(&self) -> PyResult<()> {
+        let Some(opening) = self.opening.lock().take() else {
+            return Err(PyValueError::new_err("this block was used before"));
+        };
+        *self.open.lock() = Some(opening.begin_group(self.apart));
+        Ok(())
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _kind: &Bound<'_, PyAny>,
+        _value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) {
+        let open = self.open.lock().take();
+        // It may be the last user of the opening.
+        py.allow_threads(move || drop(open));
+    }
+}
+
 pub(crate) fn register_vault_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<_Vault>()?;
     m.add_class::<_Batch>()?;
+    m.add_class::<_Group>()?;
     Ok(())
 }
