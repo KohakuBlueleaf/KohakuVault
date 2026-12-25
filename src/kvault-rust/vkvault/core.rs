@@ -40,7 +40,7 @@ impl VectorKVault {
         Ok(())
     }
 
-    fn opening(&self) -> Result<Arc<Opening>, VaultError> {
+    pub(crate) fn opening(&self) -> Result<Arc<Opening>, VaultError> {
         self.slot.lock().clone().ok_or(VaultError::Closed)
     }
 

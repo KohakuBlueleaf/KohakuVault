@@ -62,6 +62,8 @@ class VectorKVault:
         >>> new_embedding = np.random.randn(768).astype(np.float32)
         >>> vkv.update(doc_id, vector=new_embedding)
         >>> vkv.update(doc_id, value=b"updated content")
+
+    ``synchronous="full"`` makes commits survive a power failure, see ``Vault``.
     """
 
     def __init__(
@@ -74,6 +76,7 @@ class VectorKVault:
         *,
         read_only: bool = False,
         compress: Optional[bool] = None,
+        synchronous: str = "normal",
         _vault=None,
     ):
         shared = None if _vault is None else _vault._shared
@@ -81,7 +84,15 @@ class VectorKVault:
         def make(path):
             native = None if shared is None else shared.ready()
             return _VectorKVault(
-                path, table, dimensions, metric, vector_type, read_only, compress, native
+                path,
+                table,
+                dimensions,
+                metric,
+                vector_type,
+                read_only,
+                compress,
+                native,
+                synchronous,
             )
 
         self._handle = Handle(os.fspath(path), make)
@@ -110,6 +121,11 @@ class VectorKVault:
     def compress(self) -> bool:
         """Whether new values are stored compressed."""
         return self._vault.compresses()
+
+    @property
+    def synchronous(self) -> str:
+        """How safe commits to the file are: "normal" or "full", see ``Vault``."""
+        return self._vault.synchronous()
 
     def close(self) -> None:
         """Release native connections; vector writes commit before returning."""

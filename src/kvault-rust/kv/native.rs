@@ -19,7 +19,8 @@ use super::header::{EncodingType, Header, HEADER_SIZE};
 use crate::common::meta::{MetaTable, KV_FEATURES_KEY, KV_FEATURE_HEADERS};
 use crate::common::read_pool::ReadPool;
 use crate::common::{
-    checkpoint_wal, open_connection, open_readonly_connection, reader_pool, CacheError, VaultError,
+    checkpoint_wal, open_readonly_connection, open_writer, reader_pool, CacheError, Synchronous,
+    VaultError,
 };
 
 /// Options for opening a pure-Rust [`KVault`].
@@ -33,6 +34,7 @@ pub struct KVaultOptions {
     pub read_only: bool,
     pub reader_cache_kb: i64,
     pub reader_idle_limit: usize,
+    pub synchronous: Synchronous,
 }
 
 impl Default for KVaultOptions {
@@ -46,6 +48,7 @@ impl Default for KVaultOptions {
             read_only: false,
             reader_cache_kb: 8192,
             reader_idle_limit: 8,
+            synchronous: Synchronous::default(),
         }
     }
 }
@@ -58,6 +61,11 @@ impl KVaultOptions {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    pub fn synchronous(mut self, synchronous: Synchronous) -> Self {
+        self.synchronous = synchronous;
         self
     }
 }
@@ -120,7 +128,14 @@ impl KVault {
         let conn = if opts.read_only {
             open_readonly_connection(path, opts.mmap_size, opts.cache_kb)?
         } else {
-            open_connection(path, opts.enable_wal, opts.page_size, opts.mmap_size, opts.cache_kb)?
+            open_writer(
+                path,
+                opts.enable_wal,
+                opts.page_size,
+                opts.mmap_size,
+                opts.cache_kb,
+                opts.synchronous,
+            )?
         };
 
         if !opts.read_only {

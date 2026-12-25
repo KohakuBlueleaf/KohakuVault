@@ -63,6 +63,7 @@ impl Opening {
         if let Some(file) = &file {
             if let Some(found) = find(file, wish.mode) {
                 found.grow(wish.sizes);
+                found.sync_at_least(wish.synchronous);
                 return Ok(found);
             }
         }
@@ -95,6 +96,7 @@ impl Opening {
         match first {
             Some(first) => {
                 first.grow(wish.sizes);
+                first.sync_at_least(wish.synchronous);
                 Ok(first)
             }
             None => Ok(made),

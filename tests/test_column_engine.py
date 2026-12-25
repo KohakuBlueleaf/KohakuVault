@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import multiprocessing
 import sqlite3
+import threading
 
 import numpy as np
 import pytest
@@ -271,3 +272,29 @@ def test_close_rejects_append_still_serializing(tmp_path, monkeypatch):
             future.result(timeout=10)
     with ColumnVault(tmp_path / "closing.db", read_only=True) as reader:
         assert reader["n"][:] == []
+
+
+@pytest.mark.parametrize("place", ["file", ":memory:"])
+def test_many_threads_ensure_the_same_columns(tmp_path, place):
+    threads, names = 8, [f"c{number}" for number in range(60)]
+    path = tmp_path / "a.db" if place == "file" else place
+    together = threading.Barrier(threads)
+    errors = []
+
+    def work(number):
+        for name in names:
+            together.wait(30)
+            try:
+                vault.ensure(name, "i64").append(number)
+            except Exception as error:
+                errors.append(error)
+
+    with ColumnVault(path) as vault, ThreadPoolExecutor(threads) as pool:
+        list(pool.map(work, range(threads)))
+        assert errors == []
+        assert [name for name, _, _ in vault.list_columns()] == names
+        assert all(sorted(vault[name]) == list(range(threads)) for name in names)
+        with pytest.raises(ValueError, match="dtype"):
+            vault.ensure("c0", "f64")
+        with pytest.raises(RuntimeError, match='column "c0" already'):
+            vault.create_column("c0", "i64")

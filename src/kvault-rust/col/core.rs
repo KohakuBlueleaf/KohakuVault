@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::{ColError, ColResult};
 use crate::common::meta::MetaTable;
 use crate::common::opening::{Gone, Opening, Steps, Wish, Writing, PATIENCE};
+use crate::common::{Synchronous, VaultError};
 
 pub(crate) const FORMAT_VERSION: i64 = 1;
 pub(crate) const MAX_BLOCK_BYTES: usize = 512 << 20;
@@ -134,7 +135,7 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    pub(crate) fn open(path: &str, read_only: bool) -> ColResult<Self> {
+    pub(crate) fn open(path: &str, read_only: bool, synchronous: Synchronous) -> ColResult<Self> {
         if path.is_empty() || path.starts_with("file:") {
             return Err(ColError::Invalid(
                 "use a filesystem path or :memory:, not a SQLite URI".into(),
@@ -145,7 +146,8 @@ impl Core {
                 "an in-memory database cannot be opened read-only".into(),
             ));
         }
-        Self::of(Opening::join(path, Wish::plain(read_only))?, PATIENCE)
+        let wish = Wish { synchronous, ..Wish::plain(read_only) };
+        Self::of(Opening::join(path, wish)?, PATIENCE)
     }
 
     /// The columns of an opening.
@@ -202,6 +204,35 @@ impl Core {
         elem_size: usize,
         block_bytes: usize,
     ) -> ColResult<i64> {
+        self.make(name, dtype, elem_size, block_bytes, |_| {
+            Err(VaultError::Column(format!("there is a column {name:?} already")).into())
+        })
+    }
+
+    /// The number of the column `name`, which is made if there is none.
+    pub(crate) fn ensure(
+        &self,
+        name: &str,
+        dtype: &str,
+        elem_size: usize,
+        block_bytes: usize,
+    ) -> ColResult<i64> {
+        match self.info(name) {
+            Ok((id, ..)) => Ok(id),
+            Err(ColError::NotFound) => self.make(name, dtype, elem_size, block_bytes, Ok),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Make a column. If somebody else has made it, `there` gets its number.
+    fn make(
+        &self,
+        name: &str,
+        dtype: &str,
+        elem_size: usize,
+        block_bytes: usize,
+        there: impl FnOnce(i64) -> ColResult<i64>,
+    ) -> ColResult<i64> {
         if name.is_empty()
             || dtype.is_empty()
             || block_bytes == 0
@@ -211,7 +242,12 @@ impl Core {
             return Err(ColError::Invalid("invalid column name, dtype, or block size".into()));
         }
 
+        // Asked in the transaction that makes it, so that nobody comes between.
         self.write(|tx| {
+            let sql = "SELECT col_id FROM kvault_col_columns WHERE name = ?1";
+            if let Some(id) = tx.query_row(sql, [name], |row| row.get(0)).optional()? {
+                return there(id);
+            }
             tx.execute(
                 "INSERT INTO kvault_col_columns(name, dtype, elem_size, block_bytes) VALUES (?1, ?2, ?3, ?4)",
                 params![name, dtype, elem_size as i64, block_bytes as i64],

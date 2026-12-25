@@ -12,7 +12,7 @@ use rusqlite::{
 
 use super::words::Words;
 use crate::common::meta::{self, MetaTable};
-use crate::common::VaultError;
+use crate::common::{Synchronous, VaultError};
 use crate::kv::compress::expand;
 
 /// One BM25-ranked search result from [`TextVault::search`].
@@ -135,6 +135,14 @@ impl TextVault {
             read_only,
             words,
         })
+    }
+
+    /// Have every commit from now on be as safe as `synchronous` says.
+    pub fn with_synchronous(self, synchronous: Synchronous) -> Result<Self, VaultError> {
+        if let Some(conn) = &*self.conn.lock() {
+            synchronous.set_on(conn)?;
+        }
+        Ok(self)
     }
 
     /// Insert one document and return its FTS5 `rowid`.

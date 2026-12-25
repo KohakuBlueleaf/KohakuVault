@@ -17,9 +17,9 @@ use thiserror::Error;
 use core::{meta, Core};
 pub use core::{ColumnId, ColumnInfo};
 
-use crate::common::VaultError;
+use crate::common::{Synchronous, VaultError};
 #[cfg(feature = "python")]
-use crate::vault::{_Batch, _Vault, begin_batch};
+use crate::vault::{_Batch, _Vault, begin_batch, synchronous_of};
 
 pub type ColResult<T> = Result<T, ColError>;
 #[cfg(feature = "python")]
@@ -77,7 +77,14 @@ pub struct ColumnVault {
 impl ColumnVault {
     /// Open or create a column vault at `path` (or `":memory:"`).
     pub fn open(path: &str, read_only: bool) -> ColResult<Self> {
-        Ok(Self { core: Core::open(path, read_only)? })
+        Ok(Self { core: Core::open(path, read_only, Synchronous::default())? })
+    }
+
+    /// Have every commit from now on be at least as safe as `synchronous` says. It counts
+    /// for all that this process has open on the same file.
+    pub fn with_synchronous(self, synchronous: Synchronous) -> ColResult<Self> {
+        self.core.opening()?.sync_at_least(synchronous);
+        Ok(self)
     }
 
     /// Create a new logical column and return its monotonic `col_id`.
@@ -99,19 +106,22 @@ impl ColumnVault {
         elem_size: usize,
         block_bytes: usize,
     ) -> ColResult<i64> {
-        match self.info(name) {
-            Ok((id, existing_dtype, existing_elem_size, _, _)) => {
-                if existing_dtype != dtype || existing_elem_size != elem_size {
-                    return Err(ColError::Invalid(format!(
-                        "column '{name}' already exists with dtype '{existing_dtype}' \
-                         (elem_size={existing_elem_size}), requested '{dtype}' \
-                         (elem_size={elem_size})"
-                    )));
-                }
-                Ok(id)
+        loop {
+            let id = self.core.ensure(name, dtype, elem_size, block_bytes)?;
+            let (existing_dtype, existing_elem_size) = match self.info(name) {
+                Ok((_, dtype, elem_size, _, _)) => (dtype, elem_size),
+                // Somebody has deleted it meanwhile.
+                Err(ColError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            if existing_dtype != dtype || existing_elem_size != elem_size {
+                return Err(ColError::Invalid(format!(
+                    "column '{name}' already exists with dtype '{existing_dtype}' \
+                     (elem_size={existing_elem_size}), requested '{dtype}' \
+                     (elem_size={elem_size})"
+                )));
             }
-            Err(ColError::NotFound) => self.create(name, dtype, elem_size, block_bytes),
-            Err(err) => Err(err),
+            return Ok(id);
         }
     }
 
@@ -345,21 +355,30 @@ pub struct _ColumnVault {
 #[pymethods]
 impl _ColumnVault {
     #[new]
-    #[pyo3(signature = (path, read_only=false, vault=None))]
+    #[pyo3(signature = (path, read_only=false, vault=None, synchronous="normal"))]
     fn new(
         py: Python<'_>,
         path: &str,
         read_only: bool,
         vault: Option<PyRef<'_, _Vault>>,
+        synchronous: &str,
     ) -> PyResult<Self> {
         let given = vault.map(|vault| vault.share()).transpose()?;
-        let inner = py.allow_threads(|| match given {
+        let synchronous = synchronous_of(synchronous)?;
+        let core = py.allow_threads(|| match given {
             Some((opening, patience)) => {
-                Core::of(opening, patience).map(|core| ColumnVault { core })
+                opening.sync_at_least(synchronous);
+                Core::of(opening, patience)
             }
-            None => ColumnVault::open(path, read_only),
+            None => Core::open(path, read_only, synchronous),
         })?;
+        let inner = ColumnVault { core };
         Ok(Self { inner })
+    }
+
+    /// How safe commits to the file are: "normal" or "full".
+    fn synchronous(&self) -> PyResult<&'static str> {
+        Ok(self.inner.core.opening()?.synchronous().name())
     }
 
     /// Whether this thread and task have a batch open on the file.
@@ -405,6 +424,24 @@ impl _ColumnVault {
     ) -> PyResult<_ColumnId> {
         Ok(py.allow_threads(|| {
             let id = self.inner.create(name, dtype, elem_size, block_bytes)?;
+            self.inner.core.column(id).map(_ColumnId)
+        })?)
+    }
+
+    /// Like `create`, but a column of this name that somebody else has made is taken.
+    fn ensure(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        dtype: &str,
+        elem_size: usize,
+        block_bytes: usize,
+    ) -> PyResult<_ColumnId> {
+        Ok(py.allow_threads(|| {
+            let id = self
+                .inner
+                .core
+                .ensure(name, dtype, elem_size, block_bytes)?;
             self.inner.core.column(id).map(_ColumnId)
         })?)
     }

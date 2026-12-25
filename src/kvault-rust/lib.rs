@@ -24,7 +24,7 @@ mod vector_utils;
 mod vkvault;
 
 pub use col::{ColError, ColResult, ColumnId, ColumnInfo, ColumnVault};
-pub use common::VaultError;
+pub use common::{Synchronous, VaultError};
 pub use kv::{EncodingType, Header, HeaderFlags, KVault, KVaultOptions, HEADER_SIZE};
 pub use textvault::{escape_fts5_query, TextRecord, TextSearchHit, TextVault, Words};
 

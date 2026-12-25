@@ -32,7 +32,7 @@ use pyo3::types::PyDict;
 #[cfg(feature = "python")]
 use crate::common::opening::Wish;
 #[cfg(feature = "python")]
-use crate::vault::{_Vault, opening_for};
+use crate::vault::{_Vault, opening_for, synchronous_of};
 
 /// TextVault - Full-text search with arbitrary values
 ///
@@ -64,8 +64,9 @@ impl _TextVault {
     ///     words: "cjk" or "plain" (default: what the table says; "cjk" for a new one)
     ///     compress: Whether new values are compressed (default: what the table says)
     ///     vault: The opening to be a table of, in place of the one `path` leads to
+    ///     synchronous: "full" for commits that survive a power failure (default: "normal")
     #[new]
-    #[pyo3(signature = (path, table="text_vault", columns=None, read_only=false, words=None, compress=None, vault=None))]
+    #[pyo3(signature = (path, table="text_vault", columns=None, read_only=false, words=None, compress=None, vault=None, synchronous="normal"))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -76,6 +77,7 @@ impl _TextVault {
         words: Option<&str>,
         compress: Option<bool>,
         vault: Option<PyRef<'_, _Vault>>,
+        synchronous: &str,
     ) -> PyResult<Self> {
         let words = words
             .map(|name| {
@@ -85,8 +87,10 @@ impl _TextVault {
             })
             .transpose()?;
         let given = vault.map(|vault| vault.share()).transpose()?;
+        let mut wish = Wish::plain(read_only);
+        wish.synchronous = synchronous_of(synchronous)?;
         let inner = py.allow_threads(|| {
-            let (opening, patience) = opening_for(path, given, Wish::plain(read_only))?;
+            let (opening, patience) = opening_for(path, given, wish)?;
             PyTextVaultCore::new(opening, patience, table, columns, words, compress)
         })?;
         Ok(Self { inner })
@@ -100,6 +104,11 @@ impl _TextVault {
     /// How the text of this table is broken into words: "cjk" or "plain"
     fn words(&self) -> &'static str {
         self.inner.words.name()
+    }
+
+    /// How safe commits to the file are: "normal" or "full"
+    fn synchronous(&self) -> PyResult<&'static str> {
+        Ok(self.inner.opening()?.synchronous().name())
     }
 
     /// Whether new values are compressed

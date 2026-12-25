@@ -8,7 +8,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::common::opening::{Mode, OpenBatch, Opening, Sizes, Wish, PATIENCE};
-use crate::common::VaultError;
+use crate::common::{Synchronous, VaultError};
 
 /// An opening, and how long its user waits for others.
 pub(crate) type Share = (Arc<Opening>, Duration);
@@ -20,9 +20,18 @@ pub(crate) fn opening_for(
     wish: Wish,
 ) -> Result<Share, VaultError> {
     match given {
-        Some(share) => Ok(share),
+        Some(share) => {
+            share.0.sync_at_least(wish.synchronous);
+            Ok(share)
+        }
         None => Ok((Opening::join(path, wish)?, PATIENCE)),
     }
+}
+
+/// The setting that Python calls `name`.
+pub(crate) fn synchronous_of(name: &str) -> PyResult<Synchronous> {
+    Synchronous::from_name(name)
+        .ok_or_else(|| PyValueError::new_err("synchronous must be \"normal\" or \"full\""))
 }
 
 /// Begin a batch and hand it to Python. With `flush` the rows that wait are written first.
@@ -59,7 +68,7 @@ impl _Vault {
 #[pymethods]
 impl _Vault {
     #[new]
-    #[pyo3(signature = (path, read_only=false, enable_wal=true, page_size=32768, cache_kb=8192, mmap_size=0, reader_cache_kb=8192, reader_idle_limit=8, busy_seconds=5.0))]
+    #[pyo3(signature = (path, read_only=false, enable_wal=true, page_size=32768, cache_kb=8192, mmap_size=0, reader_cache_kb=8192, reader_idle_limit=8, busy_seconds=5.0, synchronous="normal"))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -72,6 +81,7 @@ impl _Vault {
         reader_cache_kb: i64,
         reader_idle_limit: usize,
         busy_seconds: f64,
+        synchronous: &str,
     ) -> PyResult<Self> {
         if reader_cache_kb <= 0 {
             return Err(PyValueError::new_err("reader_cache_kb must be positive"));
@@ -97,6 +107,7 @@ impl _Vault {
                 reader_mmap_size: mmap_size,
                 reader_idle_limit,
             },
+            synchronous: synchronous_of(synchronous)?,
         };
         let opening = py.allow_threads(|| Opening::join(path, wish))?;
         Ok(Self { slot: Mutex::new(Some(opening)), patience })
@@ -111,6 +122,11 @@ impl _Vault {
     /// Whether this thread and task have a batch open on the file.
     fn in_batch(&self) -> PyResult<bool> {
         Ok(self.opening()?.in_batch())
+    }
+
+    /// How safe commits to the file are: "normal" or "full"
+    fn synchronous(&self) -> PyResult<&'static str> {
+        Ok(self.opening()?.synchronous().name())
     }
 
     /// Write what waits in all kv tables with one commit, and count it.

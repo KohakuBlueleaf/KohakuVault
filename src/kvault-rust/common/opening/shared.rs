@@ -18,13 +18,14 @@ use super::registry::{self, names_a_file};
 use super::undone::Notes;
 use super::wish::{Mode, Sizes, Wish, PATIENCE};
 use crate::common::read_pool::{close_untouched, last_code, out_of_reach, ReadPool};
-use crate::common::{open_connection, open_readonly_connection, reader_pool, VaultError};
+use crate::common::{open_readonly_connection, open_writer, reader_pool, Synchronous, VaultError};
 use crate::kv::cache::Waiting;
 
 const STATEMENTS_KEPT: usize = 128;
 pub(super) struct Writer {
     pub(super) conn: Connection,
     sizes: Sizes,
+    synchronous: Synchronous,
     pub(super) patience: Duration,
     pub(super) batch: Option<Batch>,
 }
@@ -37,7 +38,7 @@ pub(crate) struct Opening {
     // Not dropped in a forked process, which closes them in its own time or never.
     pub(super) writer: ManuallyDrop<Mutex<Writer>>,
     pub(super) readers: ManuallyDrop<Option<ReadPool>>,
-    wanted: Mutex<Sizes>,
+    wanted: Mutex<(Sizes, Synchronous)>,
     /// What the open batch did so far.
     pub(super) notes: Mutex<Notes>,
     /// Statements that make what open tables rest on and the file does not have.
@@ -66,7 +67,14 @@ impl Opening {
                     let message = format!("unable to open database file: {path}");
                     return Err(rusqlite::Error::SqliteFailure(code, Some(message)).into());
                 }
-                open_connection(path, mode == Mode::Write, wish.page_size, mmap_size, cache_kb)?
+                open_writer(
+                    path,
+                    mode == Mode::Write,
+                    wish.page_size,
+                    mmap_size,
+                    cache_kb,
+                    wish.synchronous,
+                )?
             }
         };
         conn.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
@@ -77,7 +85,8 @@ impl Opening {
             pool.configured(reader_cache_kb, reader_mmap_size, reader_idle_limit)
                 .of_file(file_key(Path::new(path)))
         });
-        let writer = Writer { conn, sizes: wish.sizes, patience: PATIENCE, batch: None };
+        let Wish { sizes, synchronous, .. } = wish;
+        let writer = Writer { conn, sizes, synchronous, patience: PATIENCE, batch: None };
         Ok(Self {
             path: path.to_string(),
             process: std::process::id(),
@@ -85,7 +94,7 @@ impl Opening {
             gate: Gate::default(),
             writer: ManuallyDrop::new(Mutex::new(writer)),
             readers: ManuallyDrop::new(readers),
-            wanted: Mutex::new(wish.sizes),
+            wanted: Mutex::new((sizes, synchronous)),
             notes: Mutex::new(Notes::default()),
             owed: Mutex::new(Vec::new()),
             owing: AtomicBool::new(false),
@@ -104,10 +113,27 @@ impl Opening {
     /// its next turn.
     pub(crate) fn grow(&self, sizes: Sizes) {
         let mut wanted = self.wanted.lock();
-        *wanted = wanted.largest(sizes);
+        let largest = wanted.0.largest(sizes);
+        wanted.0 = largest;
         if let Some(readers) = self.readers.as_ref() {
-            readers.grow(wanted.reader_cache_kb, wanted.reader_mmap_size, wanted.reader_idle_limit);
+            readers.grow(
+                largest.reader_cache_kb,
+                largest.reader_mmap_size,
+                largest.reader_idle_limit,
+            );
         }
+    }
+
+    /// Have every commit from now on be at least as safe as `synchronous` says.
+    pub(crate) fn sync_at_least(&self, synchronous: Synchronous) {
+        let mut wanted = self.wanted.lock();
+        wanted.1 = wanted.1.max(synchronous);
+    }
+
+    /// How safe commits are.
+    #[cfg(feature = "python")]
+    pub(crate) fn synchronous(&self) -> Synchronous {
+        self.wanted.lock().1
     }
 
     pub(crate) fn reader_stats(&self) -> (usize, i64) {
@@ -185,7 +211,7 @@ impl Opening {
     ) -> Result<Turn<'_>, VaultError> {
         let mut turn =
             Turn { opening: self, entered: Some(entered), writer: self.writer.lock(), _work: work };
-        let wanted = *self.wanted.lock();
+        let (wanted, synchronous) = *self.wanted.lock();
         let writer = &mut *turn.writer;
         if writer.sizes != wanted {
             writer
@@ -195,6 +221,10 @@ impl Opening {
                 .conn
                 .pragma_update(None, "mmap_size", wanted.mmap_size)?;
             writer.sizes = wanted;
+        }
+        if writer.synchronous != synchronous && writer.conn.is_autocommit() {
+            synchronous.set_on(&writer.conn)?;
+            writer.synchronous = synchronous;
         }
         if writer.patience != patience {
             writer.conn.busy_timeout(patience)?;
@@ -210,6 +240,25 @@ impl Opening {
 
     pub(crate) fn stream_moved(&self) {
         self.gate.stream_moved();
+    }
+
+    /// After the commit of a batch: a table that joined while it was open can have asked
+    /// for more than that commit gave, and a transaction keeps what it began with.
+    pub(super) fn sync_batch(&self, writer: &mut Writer) {
+        let synchronous = self.wanted.lock().1;
+        if writer.synchronous == synchronous || synchronous.set_on(&writer.conn).is_err() {
+            return;
+        }
+        writer.synchronous = synchronous;
+        // Whatever is committed next has all that came before synced as well.
+        let conn = &writer.conn;
+        let again = conn.execute_batch("BEGIN IMMEDIATE").and_then(|()| {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            conn.execute_batch(&format!("PRAGMA user_version = {version}; COMMIT"))
+        });
+        if again.is_err() && !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
     }
 
     pub(super) fn look_at_failure(&self, conn: &Connection) {

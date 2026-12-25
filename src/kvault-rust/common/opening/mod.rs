@@ -32,7 +32,9 @@ pub(crate) use gate::tell_tasks_apart;
 pub(crate) use identity::{file_key, FileKey};
 pub(crate) use shared::Opening;
 pub(crate) use undone::Gone;
+#[cfg(any(feature = "python", test))]
+pub(crate) use wish::Mode;
 #[cfg(feature = "python")]
-pub(crate) use wish::{Mode, Sizes};
+pub(crate) use wish::Sizes;
 pub(crate) use wish::{Wish, PATIENCE};
 pub(crate) use writes::{Steps, Writing};

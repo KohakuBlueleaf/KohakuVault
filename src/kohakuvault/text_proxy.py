@@ -66,6 +66,8 @@ class TextVault:
         >>> results = tv.search_with_snippets("hello world", k=10)
         >>> for id, score, snippet, value in results:
         ...     print(f"Snippet: {snippet}")
+
+    ``synchronous="full"`` makes commits survive a power failure, see ``Vault``.
     """
 
     def __init__(
@@ -77,13 +79,14 @@ class TextVault:
         read_only: bool = False,
         words: Optional[str] = None,
         compress: Optional[bool] = None,
+        synchronous: str = "normal",
         _vault=None,
     ):
         shared = None if _vault is None else _vault._shared
 
         def make(path):
             native = None if shared is None else shared.ready()
-            return _TextVault(path, table, columns, read_only, words, compress, native)
+            return _TextVault(path, table, columns, read_only, words, compress, native, synchronous)
 
         self._handle = Handle(os.fspath(path), make)
         self._let_go = False
@@ -119,6 +122,11 @@ class TextVault:
     def compress(self) -> bool:
         """Whether new values are stored compressed."""
         return self._vault.compresses()
+
+    @property
+    def synchronous(self) -> str:
+        """How safe commits to the file are: "normal" or "full", see ``Vault``."""
+        return self._vault.synchronous()
 
     @property
     def closed(self) -> bool:

@@ -13,6 +13,7 @@
 pub mod meta;
 pub(crate) mod opening;
 pub mod read_pool;
+mod synchronous;
 
 use std::fs;
 use std::path::Path;
@@ -23,6 +24,8 @@ use pyo3::prelude::*;
 use rusqlite::blob::Blob;
 use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
+
+pub use synchronous::Synchronous;
 
 // ========================================
 // ERROR TYPES
@@ -160,6 +163,18 @@ pub fn open_connection(
     mmap_size: u64,
     cache_kb: i64,
 ) -> Result<Connection, VaultError> {
+    open_writer(path, enable_wal, page_size, mmap_size, cache_kb, Synchronous::default())
+}
+
+/// Like [`open_connection`], with commits that are as safe as `synchronous` says.
+pub(crate) fn open_writer(
+    path: &str,
+    enable_wal: bool,
+    page_size: u32,
+    mmap_size: u64,
+    cache_kb: i64,
+    synchronous: Synchronous,
+) -> Result<Connection, VaultError> {
     let is_new = !Path::new(path).exists();
 
     // Create parent directories if needed
@@ -180,6 +195,11 @@ pub fn open_connection(
         let _ = conn.execute_batch(&format!("PRAGMA page_size={};", page_size));
     }
 
+    // The change to WAL is a commit as well
+    if synchronous != Synchronous::default() {
+        synchronous.set_on(&conn)?;
+    }
+
     // Enable WAL mode
     if enable_wal {
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -189,7 +209,9 @@ pub fn open_connection(
     }
 
     // Performance pragmas
-    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    if synchronous == Synchronous::default() {
+        let _ = synchronous.set_on(&conn);
+    }
     let _ = conn.pragma_update(None, "mmap_size", mmap_size);
     // Negative cache_size means KB units
     let _ = conn.pragma_update(None, "cache_size", -cache_kb);

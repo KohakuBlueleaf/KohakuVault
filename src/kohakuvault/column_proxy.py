@@ -492,6 +492,8 @@ class ColumnVault:
 
     The new column format does not read legacy col_* tables. Use close() or a
     context manager to flush pending writes and release file handles explicitly.
+
+    ``synchronous="full"`` makes commits survive a power failure, see ``Vault``.
     """
 
     def __init__(
@@ -502,6 +504,7 @@ class ColumnVault:
         *,
         block_bytes: int = 1 << 20,
         read_only: bool = False,
+        synchronous: str = "normal",
     ):
         # Old sizing keywords remain API aliases, not legacy-format support.
         if max_chunk_bytes is not None:
@@ -518,7 +521,8 @@ class ColumnVault:
             read_only = kvault_or_path._read_only
 
         def make(path):
-            return _ColumnVault(path, read_only, None if shared is None else shared.ready())
+            native = None if shared is None else shared.ready()
+            return _ColumnVault(path, read_only, native, synchronous)
 
         self._block_bytes = block_bytes
         self._read_only = read_only
@@ -550,6 +554,11 @@ class ColumnVault:
     def closed(self) -> bool:
         return self._state.closed
 
+    @property
+    def synchronous(self) -> str:
+        """How safe commits to the file are: "normal" or "full", see ``Vault``."""
+        return self._inner.synchronous()
+
     def _check_open(self) -> None:
         self._state._check_open()
 
@@ -567,8 +576,7 @@ class ColumnVault:
     ) -> Column:
         self._check_writable()
         codec = ColumnCodec(dtype)
-        size = block_bytes if block_bytes is not None else chunk_bytes
-        size = self._block_bytes if size is None else size
+        size = self._size(chunk_bytes, block_bytes)
         deletions = self._deletions
         col_id = self._inner.create(name, dtype, codec.elem_size, size)
         with self._lock:
@@ -582,6 +590,10 @@ class ColumnVault:
         if found is not None and found._col_id == col_id:
             return found
         return self._column(name, col_id, codec, size)
+
+    def _size(self, chunk_bytes: int | None, block_bytes: int | None) -> int:
+        size = block_bytes if block_bytes is not None else chunk_bytes
+        return self._block_bytes if size is None else size
 
     def __getitem__(self, name: str) -> Column:
         self._check_open()
@@ -617,11 +629,24 @@ class ColumnVault:
                 column.enable_cache(*self._cache_config)
             return column
 
-    def ensure(self, name: str, dtype: str, **options) -> Column:
-        try:
-            column = self[name]
-        except E.NotFound:
-            return self.create_column(name, dtype, **options)
+    def ensure(
+        self,
+        name: str,
+        dtype: str,
+        chunk_bytes: int | None = None,
+        use_rust_packer: bool = True,
+        *,
+        block_bytes: int | None = None,
+    ) -> Column:
+        """The column ``name``, created if it is missing, by any number of threads at once."""
+        while True:
+            try:
+                column = self[name]
+                break
+            except E.NotFound:
+                self._check_writable()
+                elem_size = ColumnCodec(dtype).elem_size
+                self._inner.ensure(name, dtype, elem_size, self._size(chunk_bytes, block_bytes))
         if column.dtype != dtype:
             raise ValueError(f"Column {name!r} has dtype {column.dtype!r}, not {dtype!r}")
         return column

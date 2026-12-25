@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::common::Synchronous;
+
 /// How long a table waits for somebody else unless it is told otherwise.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -54,6 +56,8 @@ pub(crate) struct Wish {
     /// Whether missing folders on the way to the file are made.
     pub(crate) make_folders: bool,
     pub(crate) sizes: Sizes,
+    /// When tables ask for different ones the safest counts.
+    pub(crate) synchronous: Synchronous,
 }
 
 impl Wish {
@@ -63,6 +67,7 @@ impl Wish {
             page_size: 4096,
             make_folders: false,
             sizes: Sizes::PLAIN,
+            synchronous: Synchronous::default(),
         }
     }
 }

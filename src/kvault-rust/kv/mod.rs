@@ -60,7 +60,7 @@ use crate::common::opening::{Flushed, Mode, Opening, Sizes, Steps, Wish};
 #[cfg(feature = "python")]
 use crate::common::{checkpoint_wal, CacheError, VaultError};
 #[cfg(feature = "python")]
-use crate::vault::{_Vault, opening_for};
+use crate::vault::{_Vault, opening_for, synchronous_of};
 
 /// Main KVault struct exposed to Python.
 /// Provides a dict-like interface for key-value storage.
@@ -96,8 +96,9 @@ impl _KVault {
     /// * `cache_kb` - SQLite cache size in KB (default 100MB)
     /// * `compress` - Whether new values are compressed (default: what the table says)
     /// * `vault` - The opening to be a table of, in place of the one `path` leads to
+    /// * `synchronous` - "full" for commits that survive a power failure
     #[new]
-    #[pyo3(signature = (path, table="kv", chunk_size=1<<20, enable_wal=true, page_size=32768, mmap_size=268_435_456, cache_kb=100_000, read_only=false, reader_cache_kb=8192, reader_idle_limit=8, compress=None, vault=None))]
+    #[pyo3(signature = (path, table="kv", chunk_size=1<<20, enable_wal=true, page_size=32768, mmap_size=268_435_456, cache_kb=100_000, read_only=false, reader_cache_kb=8192, reader_idle_limit=8, compress=None, vault=None, synchronous="normal"))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         _py: Python<'_>,
@@ -113,6 +114,7 @@ impl _KVault {
         reader_idle_limit: usize,
         compress: Option<bool>,
         vault: Option<PyRef<'_, _Vault>>,
+        synchronous: &str,
     ) -> PyResult<Self> {
         if reader_cache_kb <= 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -135,6 +137,7 @@ impl _KVault {
                 reader_mmap_size: mmap_size,
                 reader_idle_limit,
             },
+            synchronous: synchronous_of(synchronous)?,
         };
         _py.allow_threads(|| {
             let (opening, patience) = opening_for(path, given, wish)?;
@@ -188,6 +191,11 @@ impl _KVault {
     /// Whether new values are compressed
     fn compresses(&self) -> bool {
         self.values.compresses()
+    }
+
+    /// How safe commits to the file are: "normal" or "full"
+    fn synchronous(&self) -> PyResult<&'static str> {
+        Ok(self.opening()?.synchronous().name())
     }
 
     /// Enable auto-packing (allows arbitrary Python objects)

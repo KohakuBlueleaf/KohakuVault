@@ -187,6 +187,7 @@ impl Opening {
         }
         if committed {
             notes.settle();
+            self.sync_batch(writer);
             self.gate.let_go();
             return Ok(());
         }

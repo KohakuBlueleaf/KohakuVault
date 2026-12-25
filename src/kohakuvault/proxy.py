@@ -216,6 +216,10 @@ class KVault(Mapping):
     compress : bool | None, default=None
         Whether new values are stored compressed. None keeps what the table says;
         a new table does not compress. Releases before 1.4 cannot read such values.
+    synchronous : str, default="normal"
+        "full" makes every commit wait until the drive has it, so that a power failure
+        takes none; with "normal" it can take the last ones. The file stays whole with
+        both. Where users of one file ask for different ones, "full" counts for all.
 
     All tables of one file that a process has open share one opening of it, see
     ``Vault``; where they ask for different memory sizes the largest counts.
@@ -237,6 +241,7 @@ class KVault(Mapping):
         reader_cache_kb: int = 8192,
         reader_idle_limit: int = 8,
         compress: Optional[bool] = None,
+        synchronous: str = "normal",
         _vault=None,
     ):
         self._chunk = _stream_size(chunk_size, "chunk_size", positive=True)
@@ -269,6 +274,7 @@ class KVault(Mapping):
                 reader_idle_limit=reader_idle_limit,
                 compress=compress,
                 vault=None if shared is None else shared.ready(),
+                synchronous=synchronous,
             )
 
         try:
@@ -309,6 +315,11 @@ class KVault(Mapping):
     def compress(self) -> bool:
         """Whether new values are stored compressed."""
         return self._native().compresses()
+
+    @property
+    def synchronous(self) -> str:
+        """How safe commits to the file are: "normal" or "full", see ``Vault``."""
+        return self._native().synchronous()
 
     def __repr__(self) -> str:
         """Return string representation."""

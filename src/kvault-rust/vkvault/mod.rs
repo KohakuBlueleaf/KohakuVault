@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::common::opening::{Sizes, Wish};
-use crate::vault::{_Vault, opening_for};
+use crate::vault::{_Vault, opening_for, synchronous_of};
 
 /// VectorKVault - Vector similarity search with arbitrary values
 ///
@@ -44,8 +44,9 @@ impl _VectorKVault {
     ///     vector_type: Element type - "f32", "int8", or "bit" (default: "f32")
     ///     compress: Whether new values are compressed (default: what the table says)
     ///     vault: The opening to be a table of, in place of the one `path` leads to
+    ///     synchronous: "full" for commits that survive a power failure (default: "normal")
     #[new]
-    #[pyo3(signature = (path, table="vec_kvault", dimensions=768, metric="cosine", vector_type="f32", read_only=false, compress=None, vault=None))]
+    #[pyo3(signature = (path, table="vec_kvault", dimensions=768, metric="cosine", vector_type="f32", read_only=false, compress=None, vault=None, synchronous="normal"))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -57,10 +58,12 @@ impl _VectorKVault {
         read_only: bool,
         compress: Option<bool>,
         vault: Option<PyRef<'_, _Vault>>,
+        synchronous: &str,
     ) -> PyResult<Self> {
         let given = vault.map(|vault| vault.share()).transpose()?;
         let mut wish = Wish::plain(read_only);
         wish.make_folders = true;
+        wish.synchronous = synchronous_of(synchronous)?;
         wish.sizes = Sizes { mmap_size: 268_435_456, ..Sizes::PLAIN };
         let inner = py.allow_threads(|| {
             let shape = VectorKVault::shape(dimensions, metric, vector_type)?;
@@ -73,6 +76,11 @@ impl _VectorKVault {
     /// Let go of the file, which closes with its last table
     fn close(&self, py: Python<'_>) {
         py.allow_threads(|| self.inner.close());
+    }
+
+    /// How safe commits to the file are: "normal" or "full"
+    fn synchronous(&self) -> PyResult<&'static str> {
+        Ok(self.inner.opening()?.synchronous().name())
     }
 
     /// Whether new values are compressed

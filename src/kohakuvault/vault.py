@@ -54,6 +54,10 @@ class Vault:
     busy_seconds : float, default=5.0
         How long a write waits for a batch of somebody else, or for another program,
         before it raises ``DatabaseBusy``.
+    synchronous : str, default="normal"
+        "full" makes every commit wait until the drive has it, so that a power failure
+        takes none; with "normal" it can take the last ones. The file stays whole with
+        both. Where users of one file ask for different ones, "full" counts for all.
     """
 
     def __init__(
@@ -68,6 +72,7 @@ class Vault:
         reader_cache_kb: int = 8192,
         reader_idle_limit: int = 8,
         busy_seconds: float = 5.0,
+        synchronous: str = "normal",
     ):
         self._path = os.fspath(path)
         self._read_only = read_only
@@ -85,6 +90,7 @@ class Vault:
                 reader_cache_kb,
                 reader_idle_limit,
                 busy_seconds,
+                synchronous,
             )
 
         # Its tables have it as well, and not this object.
@@ -102,6 +108,11 @@ class Vault:
     @property
     def closed(self) -> bool:
         return self._shared.closed
+
+    @property
+    def synchronous(self) -> str:
+        """How safe commits are, "full" as soon as any user of the file asked for it."""
+        return _mapped(lambda: self._shared.native.synchronous())
 
     # Tables
 
