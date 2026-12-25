@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 
-use super::Opening;
+use super::shared::Opening;
 use crate::common::VaultError;
 use crate::kv::cache::{same_entry, Entry, Waiting};
 

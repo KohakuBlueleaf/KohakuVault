@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::kv::cache::KvCache;
+use crate::common::VaultError;
+use crate::kv::cache::{Entry, KvCache, Waiting};
 
 const SHORT: Duration = Duration::from_millis(50);
 

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use super::fork::Work;
 use super::gate::Entered;
+use super::shared::{last_reason, Opening};
 use super::undone::Mark;
-use super::{last_reason, Opening};
 use crate::common::{is_busy, VaultError};
 
 /// The open batch of an opening.

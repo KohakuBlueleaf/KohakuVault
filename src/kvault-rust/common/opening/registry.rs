@@ -7,7 +7,9 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
 
 use super::fork::{was_cut, Work};
-use super::{file_key, FileKey, Mode, Opening, Wish};
+use super::identity::{file_key, FileKey};
+use super::shared::Opening;
+use super::wish::{Mode, Wish};
 use crate::common::VaultError;
 
 struct Entry {
