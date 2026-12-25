@@ -3,10 +3,10 @@
 import array
 import collections
 import hashlib
+import io
 import json
 import math
 import random
-import sqlite3
 from pathlib import Path
 
 import numpy as np
@@ -25,10 +25,19 @@ def _value(expression):
     return eval(expression, dict(NAMES))
 
 
-def _encoding(path, key):
-    with sqlite3.connect(path) as conn:
-        (stored,) = conn.execute("SELECT value FROM kv WHERE key = ?", (key.encode(),)).fetchone()
-    return bytes(stored)[3]
+def _encoding(kv, key):
+    stored = io.BytesIO()
+    kv.get_to_file(key, stored)
+    return stored.getvalue()[3]
+
+
+def _is_nested(value, depth):
+    """Whether ``value`` is 1 in ``depth`` lists; ``==`` ends at 1000 before Python 3.12."""
+    for _ in range(depth):
+        if type(value) is not list or len(value) != 1:
+            return False
+        value = value[0]
+    return value == 1
 
 
 @pytest.mark.parametrize("column, kind", list(enumerate(KINDS, 1)))
@@ -120,7 +129,7 @@ def test_as_deep_as_it_can_be_read_again(kind, depth):
     value = 1
     for _ in range(depth):
         value = [value]
-    assert packer.unpack(packer.pack(value), 0) == value
+    assert _is_nested(packer.unpack(packer.pack(value), 0), depth)
     endless = {}
     endless["again"] = endless
     for too_deep in ([value], endless):
@@ -160,7 +169,7 @@ def test_columns_and_wrappers_take_bytes(tmp_path):
     with KVault(path) as kv:
         for encoding, wrapper in ((4, MsgPack), (5, Cbor)):
             kv["row"] = wrapper(row)
-            assert _encoding(path, "row") == encoding
+            assert _encoding(kv, "row") == encoding
             assert kv["row"] == read
 
 
@@ -177,12 +186,11 @@ def test_columns_and_wrappers_take_bytes(tmp_path):
     ],
 )
 def test_automatic_packing_prefers_what_every_release_reads(tmp_path, value, with_pickle, without):
-    path = tmp_path / "a.db"
-    with KVault(path) as kv:
+    with KVault(tmp_path / "a.db") as kv:
         for use_pickle, encoding in ((True, with_pickle), (False, without)):
             kv.enable_auto_pack(use_pickle=use_pickle)
             kv["a"] = value
-            assert _encoding(path, "a") == encoding
+            assert _encoding(kv, "a") == encoding
             assert kv["a"] == value
 
 
