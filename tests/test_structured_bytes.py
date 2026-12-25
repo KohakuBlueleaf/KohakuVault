@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from kohakuvault import Cbor, ColumnVault, DataPacker, KVault, MsgPack
+from kohakuvault import Cbor, ColumnVault, DataPacker, KVault, MsgPack, TextVault
 
 KINDS = ("msgpack", "cbor")
 WRITTEN_BY_1_4_0 = json.loads(
@@ -64,8 +64,6 @@ NEW_FORMS = [
     (b"\x00\xff", "c40200ff", "4200ff"),
     (bytearray(b"ab"), "c4026162", "426162"),
     ({"png": b"\x89P"}, "81a3706e67c4028950", "a163706e67428950"),
-    (math.inf, "cb7ff0000000000000", "f97c00"),
-    ([-math.inf], "91cbfff0000000000000", "81f9fc00"),
     ({1: "a", None: 2}, "8201a161c002", "a2016161f602"),
     ({b"k": 1, "k": 2}, "82c4016b01a16b02", "a2416b01616b02"),
     ({(1, 2): 3}, "8192010203", "a182010203"),
@@ -86,11 +84,37 @@ def test_bytes_and_keys_and_numbers_beyond_json(value, msgpack, cbor):
         assert packer.unpack(bytes.fromhex(data), 0) == value
 
 
-def test_nan_stays_nan():
-    for kind, data in zip(KINDS, ("91cb7ff8000000000000", "81f97e00")):
-        packer = DataPacker(kind)
-        assert packer.pack([math.nan]).hex() == data
-        assert math.isnan(packer.unpack(bytes.fromhex(data), 0)[0])
+BEYOND_JSON = {"a": [math.inf, -math.inf], "b": math.nan}
+
+
+def test_nan_and_the_infinities_are_null_unless_a_program_keeps_them(tmp_path):
+    """Published programs send what they read on as JSON, and that must go on working."""
+    as_null = {"a": [None, None], "b": None}
+    # As 1.4.0 wrote them.
+    for kind, data in zip(KINDS, ("82a16192c0c0a162c0", "a2616182f6f66162f6")):
+        assert DataPacker(kind).pack(BEYOND_JSON).hex() == data
+    with ColumnVault(tmp_path / "a.db") as columns:
+        for kind in KINDS:
+            column = columns.ensure(kind, kind)
+            column.append(BEYOND_JSON)
+            assert column[0] == as_null
+    with KVault(":memory:") as kv, TextVault(":memory:") as texts:
+        for table in (kv, texts):
+            for use_pickle in (True, False):
+                table.enable_auto_pack(use_pickle=use_pickle)
+                table["a"] = BEYOND_JSON
+                assert table["a"] == as_null
+
+        kept = (
+            ("82a16192cb7ff0000000000000cbfff0000000000000a162cb7ff8000000000000", MsgPack),
+            ("a2616182f97c00f9fc006162f97e00", Cbor),
+        )
+        for kind, (data, wrapper) in zip(KINDS, kept):
+            packer = DataPacker(kind, keep_nan=True)
+            assert packer.pack(BEYOND_JSON).hex() == data
+            kv["a"] = wrapper(BEYOND_JSON)
+            for read in (packer.unpack(bytes.fromhex(data), 0), kv["a"]):
+                assert read["a"] == BEYOND_JSON["a"] and math.isnan(read["b"])
 
 
 def test_whole_numbers_of_any_size_in_cbor():
@@ -182,7 +206,6 @@ def test_columns_and_wrappers_take_bytes(tmp_path):
         ([bytearray(b"x")], 1, 4),
         ({1: 2}, 1, 4),
         ([2**64], 1, 5),
-        ({"a": [math.inf]}, 4, 4),
     ],
 )
 def test_automatic_packing_prefers_what_every_release_reads(tmp_path, value, with_pickle, without):

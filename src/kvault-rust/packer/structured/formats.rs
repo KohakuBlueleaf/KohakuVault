@@ -17,19 +17,20 @@ fn refused(what: &'static str) -> impl Fn(&dyn Display) -> PyErr {
     move |error| PyValueError::new_err(format!("{what} failed: {error}"))
 }
 
-fn messagepack(value: &Bound<PyAny>, forms: Forms) -> PyResult<Vec<u8>> {
-    rmp_serde::to_vec(&FromPython::new(value, forms))
+fn messagepack(value: &Bound<PyAny>, forms: Forms, keep_nan: bool) -> PyResult<Vec<u8>> {
+    rmp_serde::to_vec(&FromPython::new(value, forms, keep_nan))
         .map_err(|error| refused("MessagePack encoding")(&error))
 }
 
-/// Pack Python object to MessagePack format.
-pub fn pack_messagepack(value: &Bound<PyAny>) -> PyResult<Vec<u8>> {
-    messagepack(value, Forms::MessagePack)
+/// Pack Python object to MessagePack format. NaN and the infinities are null, as every
+/// release has written them, unless `keep_nan`.
+pub fn pack_messagepack(value: &Bound<PyAny>, keep_nan: bool) -> PyResult<Vec<u8>> {
+    messagepack(value, Forms::MessagePack, keep_nan)
 }
 
 /// Pack Python object to MessagePack format, if releases before 1.4.1 read it too.
 pub(crate) fn pack_for_every_release(value: &Bound<PyAny>) -> PyResult<Vec<u8>> {
-    messagepack(value, Forms::EveryRelease)
+    messagepack(value, Forms::EveryRelease, false)
 }
 
 /// Pack Python object to MessagePack format with JSON Schema validation.
@@ -51,7 +52,7 @@ pub fn pack_messagepack_validated(
         )));
     }
 
-    pack_messagepack(value)
+    pack_messagepack(value, false)
 }
 
 /// Unpack MessagePack data to Python object.
@@ -63,10 +64,10 @@ pub fn unpack_messagepack(py: Python, data: &[u8]) -> PyResult<PyObject> {
         .map_err(|error| refused("MessagePack decoding")(&error))
 }
 
-/// Pack Python object to CBOR format.
-pub fn pack_cbor(value: &Bound<PyAny>, _schema: Option<&str>) -> PyResult<Vec<u8>> {
+/// Pack Python object to CBOR format, with NaN as in [`pack_messagepack`].
+pub fn pack_cbor(value: &Bound<PyAny>, _schema: Option<&str>, keep_nan: bool) -> PyResult<Vec<u8>> {
     let mut buf = Vec::new();
-    ciborium::ser::into_writer(&FromPython::new(value, Forms::Cbor), &mut buf)
+    ciborium::ser::into_writer(&FromPython::new(value, Forms::Cbor, keep_nan), &mut buf)
         .map_err(|error| refused("CBOR encoding")(&error))?;
 
     // TODO: CDDL validation if schema provided

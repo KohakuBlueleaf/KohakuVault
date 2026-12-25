@@ -322,7 +322,7 @@ class DataPacker:
     Provides significant performance improvements for bulk operations.
     """
 
-    def __init__(self, dtype: str) -> None:
+    def __init__(self, dtype: str, *, keep_nan: bool = False) -> None:
         """
         Create a DataPacker from dtype string.
 
@@ -341,6 +341,9 @@ class DataPacker:
             - "bytes:128" - Fixed 128-byte data (padded)
             - "msgpack" - MessagePack (structured data)
             - "cbor" - CBOR (alternative structured format)
+        keep_nan : bool, default=False
+            Whether msgpack and cbor keep NaN and the infinities. Otherwise they come
+            back as None, which JSON has a form for.
 
         Examples
         --------

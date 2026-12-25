@@ -39,6 +39,8 @@ impl Forms {
 pub(super) struct FromPython<'a, 'py> {
     object: &'a Bound<'py, PyAny>,
     forms: Forms,
+    /// Whether NaN and the infinities stay what they are, and do not become null.
+    keep_nan: bool,
     /// How many more levels may follow.
     depth: usize,
 }
@@ -52,8 +54,8 @@ impl Serialize for Raw<'_> {
 }
 
 impl<'a, 'py> FromPython<'a, 'py> {
-    pub(super) fn new(object: &'a Bound<'py, PyAny>, forms: Forms) -> Self {
-        Self { object, forms, depth: forms.depth() }
+    pub(super) fn new(object: &'a Bound<'py, PyAny>, forms: Forms, keep_nan: bool) -> Self {
+        Self { object, forms, keep_nan, depth: forms.depth() }
     }
 
     /// What holds the values of this one.
@@ -65,7 +67,12 @@ impl<'a, 'py> FromPython<'a, 'py> {
     }
 
     fn of<'b>(&self, object: &'b Bound<'py, PyAny>) -> FromPython<'b, 'py> {
-        FromPython { object, forms: self.forms, depth: self.depth }
+        FromPython { object, ..*self }
+    }
+
+    /// A key; one that is NaN is never null, which could be another key.
+    fn key<'b>(&self, object: &'b Bound<'py, PyAny>) -> FromPython<'b, 'py> {
+        FromPython { object, keep_nan: true, ..*self }
     }
 
     fn number<S: Serializer>(
@@ -117,7 +124,7 @@ impl<'a, 'py> FromPython<'a, 'py> {
             }
             let mut map = serializer.serialize_map(Some(entries.len()))?;
             for (key, value) in entries {
-                map.serialize_entry(&inner.of(key), &inner.of(value))?;
+                map.serialize_entry(&inner.key(key), &inner.of(value))?;
             }
             return map.end();
         };
@@ -183,7 +190,11 @@ impl Serialize for FromPython<'_, '_> {
             return serializer.serialize_str(&value.to_cow().map_err(S::Error::custom)?);
         }
         if let Ok(value) = object.downcast::<PyFloat>() {
-            return serializer.serialize_f64(value.value());
+            let value = value.value();
+            return match value.is_finite() || self.keep_nan {
+                true => serializer.serialize_f64(value),
+                false => serializer.serialize_unit(),
+            };
         }
         if let Ok(list) = object.downcast_exact::<PyList>() {
             let count = list.len();

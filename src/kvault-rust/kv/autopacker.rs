@@ -19,7 +19,8 @@
 use super::header::EncodingType;
 use super::number::Number;
 use crate::packer::{
-    pack_cbor, pack_for_every_release, pack_messagepack, DataPacker, ElementType, PackerDType,
+    pack_cbor, pack_for_every_release, pack_messagepack, unpack_cbor, unpack_messagepack,
+    DataPacker, ElementType, PackerDType,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
@@ -117,9 +118,7 @@ impl AutoPacker {
 
             return match encoding_name.as_str() {
                 "msgpack" => {
-                    let packer =
-                        DataPacker { dtype: PackerDType::MessagePack { fixed_size: None } };
-                    let bytes = packer.pack_impl(py, &data)?;
+                    let bytes = pack_messagepack(&data, true)?;
                     Ok((bytes, EncodingType::MessagePack))
                 }
                 "json" => {
@@ -129,9 +128,7 @@ impl AutoPacker {
                     Ok((bytes, EncodingType::Json))
                 }
                 "cbor" => {
-                    let packer =
-                        DataPacker { dtype: PackerDType::Cbor { schema: None, fixed_size: None } };
-                    let bytes = packer.pack_impl(py, &data)?;
+                    let bytes = pack_cbor(&data, None, true)?;
                     Ok((bytes, EncodingType::Cbor))
                 }
                 "pickle" => {
@@ -207,7 +204,8 @@ impl AutoPacker {
     }
 
     /// Releases before 1.4.1 read pickles, and no MessagePack with bytes or with keys that
-    /// are not text.
+    /// are not text. NaN and the infinities are null in the other two, as before: programs
+    /// hand what they read on as JSON, which has none.
     fn serialize_container(
         &self,
         py: Python<'_>,
@@ -220,10 +218,10 @@ impl AutoPacker {
             let pickled = py.import("pickle")?.call_method1("dumps", (obj,))?;
             return Ok((pickled.extract()?, EncodingType::Pickle));
         }
-        if let Ok(bytes) = pack_messagepack(obj) {
+        if let Ok(bytes) = pack_messagepack(obj, false) {
             return Ok((bytes, EncodingType::MessagePack));
         }
-        match pack_cbor(obj, None) {
+        match pack_cbor(obj, None, false) {
             Ok(bytes) => Ok((bytes, EncodingType::Cbor)),
             Err(error) => Err(pyo3::exceptions::PyTypeError::new_err(format!(
                 "Cannot auto-pack object with pickle disabled: {}",
@@ -277,7 +275,7 @@ impl AutoPacker {
             element_type,
             fixed_shape: None, // Arbitrary shape
         };
-        let packer = DataPacker { dtype };
+        let packer = DataPacker { dtype, keep_nan: false };
 
         // Pack the array; every release reads it by the shape in it, and leaves out the rest
         let mut bytes = packer.pack_impl(py, obj)?;
@@ -343,10 +341,7 @@ impl AutoPacker {
                     .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
                 Ok(s.into_pyobject(py).unwrap().into_any().unbind())
             }
-            EncodingType::MessagePack => {
-                let packer = DataPacker { dtype: PackerDType::MessagePack { fixed_size: None } };
-                packer.unpack_impl(py, data, 0)
-            }
+            EncodingType::MessagePack => unpack_messagepack(py, data),
             EncodingType::Json => {
                 let json_mod = py.import("json")?;
                 let text = std::str::from_utf8(data)
@@ -354,11 +349,7 @@ impl AutoPacker {
                 let decoded = json_mod.call_method1("loads", (text,))?;
                 Ok(decoded.into())
             }
-            EncodingType::Cbor => {
-                let packer =
-                    DataPacker { dtype: PackerDType::Cbor { schema: None, fixed_size: None } };
-                packer.unpack_impl(py, data, 0)
-            }
+            EncodingType::Cbor => unpack_cbor(py, data),
             EncodingType::Pickle => {
                 if !self.use_pickle_fallback {
                     return Err(pickle_refused(py, key));

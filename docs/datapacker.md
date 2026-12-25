@@ -79,7 +79,8 @@ Schemas are cached by MD5 hash, so reusing the same schema in multiple packers i
 
 | Python | MessagePack | CBOR | Read back as |
 |---|---|---|---|
-| `None`, `bool`, `str`, `float` with NaN and infinities | yes | yes | the same |
+| `None`, `bool`, `str`, `float` | yes | yes | the same |
+| NaN and the infinities | with `keep_nan=True` | with `keep_nan=True` | the same, otherwise `None` |
 | `int` | -2**63 to 2**64 - 1 | any size | the same |
 | `bytes`, `bytearray` | yes | yes | `bytes` |
 | `list`, `tuple`, `set`, other sequences | yes | yes | `list` |
@@ -88,6 +89,8 @@ Schemas are cached by MD5 hash, so reusing the same schema in multiple packers i
 If all keys of a dict are text they are written in the order of their text, so equal dicts have equal bytes; otherwise in the order of the dict. A tuple may be a key, and comes back as one. Lists and dicts may lie in each other 1023 times in MessagePack and 256 times in CBOR. Anything else raises `ValueError`, and so do, when reading, extension types of MessagePack and tags of CBOR other than those of large whole numbers.
 
 A packer with a JSON Schema takes values of JSON only: text as keys and no bytes.
+
+`DataPacker("msgpack")` writes NaN and the infinities as null, and so do columns and the automatic packing of dicts and lists: much of what is read back is handed on as JSON, which has no form for them. `DataPacker("msgpack", keep_nan=True)`, `MsgPack(value)` and `Cbor(value)` keep them.
 
 ## Auto-Pack Integration
 

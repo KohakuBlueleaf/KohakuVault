@@ -252,6 +252,8 @@ impl PackerDType {
 #[pyclass]
 pub struct DataPacker {
     pub(crate) dtype: PackerDType,
+    /// Whether msgpack and cbor keep NaN and the infinities, in place of null.
+    pub(crate) keep_nan: bool,
 }
 
 #[pymethods]
@@ -269,9 +271,10 @@ impl DataPacker {
     /// packer = DataPacker("cbor")         # CBOR
     /// ```
     #[new]
-    fn new(dtype_str: &str) -> PyResult<Self> {
+    #[pyo3(signature = (dtype_str, *, keep_nan=false))]
+    fn new(dtype_str: &str, keep_nan: bool) -> PyResult<Self> {
         let dtype = PackerDType::from_str(dtype_str)?;
-        Ok(Self { dtype })
+        Ok(Self { dtype, keep_nan })
     }
 
     /// Create MessagePack packer with JSON Schema validation
@@ -293,6 +296,7 @@ impl DataPacker {
                 schema: schema_value,
                 compiled_schema: std::sync::Arc::new(compiled),
             },
+            keep_nan: false,
         })
     }
 
@@ -302,6 +306,7 @@ impl DataPacker {
     fn with_cddl_schema(schema: Option<&str>) -> PyResult<Self> {
         Ok(Self {
             dtype: PackerDType::Cbor { schema: schema.map(|s| s.to_string()), fixed_size: None },
+            keep_nan: false,
         })
     }
 
@@ -451,7 +456,7 @@ impl DataPacker {
             }
 
             PackerDType::MessagePack { fixed_size } => {
-                let bytes = pack_messagepack(value)?;
+                let bytes = pack_messagepack(value, self.keep_nan)?;
                 if let Some(size) = fixed_size {
                     pack_bytes(&bytes, Some(*size))
                 } else {
@@ -465,7 +470,7 @@ impl DataPacker {
             }
 
             PackerDType::Cbor { schema, fixed_size } => {
-                let bytes = pack_cbor(value, schema.as_deref())?;
+                let bytes = pack_cbor(value, schema.as_deref(), self.keep_nan)?;
                 if let Some(size) = fixed_size {
                     pack_bytes(&bytes, Some(*size))
                 } else {
