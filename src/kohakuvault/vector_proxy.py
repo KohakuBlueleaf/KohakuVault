@@ -290,7 +290,9 @@ class VectorKVault:
         Parameters
         ----------
         use_pickle : bool, default=True
-            Allow pickle for custom objects as last resort
+            Write custom objects as pickles, as a last resort, and read pickles.
+            If False, reading a pickled value raises ``PickleRefused`` and runs no
+            code; listing keys and deleting still work.
         """
         try:
             self._vault.enable_auto_pack(use_pickle)
@@ -383,6 +385,8 @@ class VectorKVault:
         """
         try:
             return self.get(query_vector)
+        except E.PickleRefused:
+            raise
         except (E.NotFound, E.KohakuVaultError) as ex:
             # Handle both NotFound and RuntimeError from empty database
             raise KeyError("No vectors found in database") from ex

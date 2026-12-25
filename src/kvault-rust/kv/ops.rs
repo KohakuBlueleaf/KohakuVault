@@ -100,7 +100,7 @@ impl _KVault {
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|cache| cache.get(&key)));
         if let Some(value) = cached {
-            return self.decode_result(py, &value);
+            return self.decode_result(py, &key, &value);
         }
         let data = py.allow_threads(|| -> Result<SharedValue, VaultError> {
             let cached = self
@@ -124,7 +124,7 @@ impl _KVault {
                     .ok_or_else(|| VaultError::NotFound("Key not found".into()))
             })
         })?;
-        self.decode_result(py, &data)
+        self.decode_result(py, &key, &data)
     }
 
     pub(crate) fn delete_impl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {

@@ -3,7 +3,7 @@
 //! TextVault provides full-text search using SQLite's FTS5 extension with BM25 ranking.
 //! It also supports exact key-value lookups using FTS5 exact phrase matching.
 
-use crate::kv::autopacker::AutoPacker;
+use crate::kv::autopacker::{AutoPacker, ValueKey};
 use crate::kv::header::EncodingType;
 use parking_lot::Mutex;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -234,7 +234,12 @@ impl TextVault {
     /// Decode and deserialize value (EXACTLY SAME AS KVault/VectorKVault)
     ///
     /// This method auto-decodes based on header if auto-pack is enabled
-    pub(crate) fn decode_and_deserialize(&self, py: Python<'_>, data: &[u8]) -> PyResult<PyObject> {
+    pub(crate) fn decode_and_deserialize(
+        &self,
+        py: Python<'_>,
+        key: ValueKey<'_>,
+        data: &[u8],
+    ) -> PyResult<PyObject> {
         // Check if auto-pack is enabled for auto-decoding
         let has_auto_pack = self.auto_packer.lock().is_some();
 
@@ -248,7 +253,7 @@ impl TextVault {
                 // Has header - auto-decode based on encoding type
                 let auto_pack_guard = self.auto_packer.lock();
                 if let Some(ref packer) = *auto_pack_guard {
-                    return packer.deserialize(py, &decoded_data, h.encoding);
+                    return packer.deserialize(py, &decoded_data, h.encoding, key);
                 }
             }
 

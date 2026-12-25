@@ -2,11 +2,12 @@
 //!
 //! Provides full-text search using FTS5 with BM25 ranking.
 
+use crate::kv::autopacker::ValueKey;
 use crate::textvault::core::TextVault;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 /// Escape a query string for safe FTS5 literal/phrase matching.
 ///
@@ -118,11 +119,27 @@ impl TextVault {
             let positive_score = -score;
 
             // Auto-decode value (EXACTLY SAME AS KVault/VectorKVault)
-            let decoded_value = self.decode_and_deserialize(py, &value_bytes)?;
+            let decoded_value = self.decode_and_deserialize(py, ValueKey::Id(id), &value_bytes)?;
             output.push((id, positive_score, decoded_value));
         }
 
         Ok(output)
+    }
+
+    /// The id of the best match of a literal query, without reading its value
+    pub fn best_match(&self, query: &str) -> PyResult<Option<i64>> {
+        let query = escape_fts5_query(query);
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT rowid FROM {table} WHERE {table} MATCH ? ORDER BY bm25({table}) LIMIT 1",
+            table = &self.table
+        );
+        let conn = self.conn.lock();
+        conn.query_row(&sql, params![query], |row| row.get(0))
+            .optional()
+            .map_err(|e| PyRuntimeError::new_err(format!("Query failed: {}", e)))
     }
 
     /// Search and return documents with their text content
@@ -228,7 +245,7 @@ impl TextVault {
             };
 
             // Auto-decode value
-            let decoded_value = self.decode_and_deserialize(py, &value_bytes)?;
+            let decoded_value = self.decode_and_deserialize(py, ValueKey::Id(id), &value_bytes)?;
             output.push((id, positive_score, texts_py, decoded_value));
         }
 
@@ -335,7 +352,7 @@ impl TextVault {
             let positive_score = -score;
 
             // Auto-decode value
-            let decoded_value = self.decode_and_deserialize(py, &value_bytes)?;
+            let decoded_value = self.decode_and_deserialize(py, ValueKey::Id(id), &value_bytes)?;
             output.push((id, positive_score, snippet, decoded_value));
         }
 

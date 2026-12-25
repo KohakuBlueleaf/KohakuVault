@@ -1,5 +1,6 @@
 //! CRUD operations for TextVault
 
+use crate::kv::autopacker::ValueKey;
 use crate::textvault::core::TextVault;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -254,7 +255,7 @@ impl TextVault {
                 };
 
                 // Auto-decode value (EXACTLY SAME AS KVault/VectorKVault)
-                let value_py = self.decode_and_deserialize(py, &value_bytes)?;
+                let value_py = self.decode_and_deserialize(py, ValueKey::Id(id), &value_bytes)?;
 
                 Ok((texts_py, value_py))
             }
@@ -294,7 +295,7 @@ impl TextVault {
             Ok(result)
         })?;
         match result {
-            Some(value_bytes) => self.decode_and_deserialize(py, &value_bytes),
+            Some(value_bytes) => self.decode_and_deserialize(py, ValueKey::Text(key), &value_bytes),
             None => Err(pyo3::exceptions::PyKeyError::new_err(format!("Key not found: {}", key))),
         }
     }

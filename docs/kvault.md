@@ -43,6 +43,22 @@ kv.disable_auto_pack()                 # revert to bytes-only
 kv.auto_pack_enabled()                 # -> bool
 ```
 
+### Files you do not trust
+
+Reading a pickle can run code. `use_pickle=False` turns pickles off in both directions: none is written as a fallback, and none is read.
+
+```python
+from kohakuvault import PickleRefused
+
+kv.enable_auto_pack(use_pickle=False)
+try:
+    value = kv["settings"]
+except PickleRefused as error:
+    print(error.key)                   # b"settings"; nothing of it was run
+```
+
+Every read of a pickled value raises `PickleRefused` with its key: `get()` (also with a default), `[]`, `get_many()`, `setdefault()`, `pop()`, and `values()`/`items()` when they reach the batch that holds it. `pop()` leaves the value in place. `keys()`, `in`, `len()`, `delete()` and `get_to_file()` (raw stored bytes) work as before, and so do all other encodings. To read pickles of a file you trust, call `enable_auto_pack(use_pickle=True)`. `TextVault` and `VectorKVault` do the same and name the row ID.
+
 Need raw headers for custom tooling? `enable_headers()`/`disable_headers()` toggle the header injection while keeping bytes untouched.
 
 ### Explicit encodings (optional)
@@ -75,7 +91,7 @@ These APIs materialize the entire explicitly supplied batch. They reject generat
 
 ## Mapping operations
 
-- `pop(key)` atomically removes and returns the decoded value, raising `KeyError` if absent. `pop(key, default)` returns that exact default only for a missing key; a stored `None` is a value. Reads/deletes share an immediate transaction, and pending values are removed only after successful SQL. The deletion commits before decoding, so a decoding exception does not restore the raw record.
+- `pop(key)` atomically removes and returns the decoded value, raising `KeyError` if absent. `pop(key, default)` returns that exact default only for a missing key; a stored `None` is a value. Reads/deletes share an immediate transaction, and pending values are removed only after successful SQL. The deletion commits before decoding, so a decoding exception does not restore the raw record; a value refused with `PickleRefused` is not deleted.
 - `setdefault(key, default=None)` returns the existing decoded value without serializing an unused default. If absent, it serializes outside locks, then rechecks under the writer reservation and inserts atomically. Insertions commit directly and reject an enabled cache lock; existing pending values remain readable. Non-byte defaults are no longer coerced through `bytes()`.
 - `clear()` issues one transactional `DELETE` and retires this handle's pending data after commit. A trigger/SQL failure leaves all existing and pending values intact. Like `delete()`/`pop()`, it commits directly even inside a cache context.
 - Mutating mapping calls reject read-only handles; `setdefault()` can return an already-existing value on a read-only handle. `pop()`, `setdefault()` and `clear()` do not automatically replay on failure.
@@ -164,7 +180,7 @@ When `size` is omitted, KohakuVault attempts to determine it via `seek/tell` or 
 | Auto-pack | `enable_auto_pack`, `disable_auto_pack`, `auto_pack_enabled`, `enable_headers`, `disable_headers`, `headers_enabled` |
 | Maintenance | `checkpoint`, `optimize`, `close`, `reader_pool_stats()`, `background_flush_error` (property) |
 
-Missing indexed keys and `pop()` without a default raise `KeyError`; closed/invalid iteration use can raise `ValueError`. Other operation errors are mapped through `kohakuvault.errors`: `DatabaseBusy`, `NotFound`, `InvalidArgument`, `IoError`, or `KohakuVaultError` for unexpected failures.
+Missing indexed keys and `pop()` without a default raise `KeyError`; closed/invalid iteration use can raise `ValueError`. Other operation errors are mapped through `kohakuvault.errors`: `DatabaseBusy`, `NotFound`, `InvalidArgument`, `IoError`, `PickleRefused`, or `KohakuVaultError` for unexpected failures.
 
 ## Interop Patterns
 

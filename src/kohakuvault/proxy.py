@@ -744,6 +744,7 @@ class KVault(Mapping):
 
         Stored None is distinct from a missing key. SQL commits before decoding;
         a decoding error does not restore the removed raw value. No automatic retry.
+        A value refused with ``PickleRefused`` is not removed.
 
         Parameters
         ----------
@@ -1155,7 +1156,9 @@ class KVault(Mapping):
         Parameters
         ----------
         use_pickle : bool, default=True
-            Allow pickle for custom objects as last resort
+            Write custom objects as pickles, as a last resort, and read pickles.
+            If False, reading a pickled value raises ``PickleRefused`` and runs no
+            code; listing keys and deleting still work.
 
         Example
         -------

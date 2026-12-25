@@ -6,6 +6,7 @@ use rusqlite::params;
 
 use super::core::VectorKVault;
 use super::metrics::SimilarityMetric;
+use crate::kv::autopacker::ValueKey;
 
 impl VectorKVault {
     pub fn search(
@@ -50,7 +51,7 @@ impl VectorKVault {
         // Decode only after releasing the SQLite snapshot and connection.
         rows.into_iter()
             .map(|(id, distance, value)| {
-                Ok((id, distance, self.decode_and_deserialize(py, &value)?))
+                Ok((id, distance, self.decode_and_deserialize(py, ValueKey::Id(id), &value)?))
             })
             .collect()
     }

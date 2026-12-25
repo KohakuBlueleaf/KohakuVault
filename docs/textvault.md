@@ -215,6 +215,8 @@ tv.disable_auto_pack()
 tv.enable_auto_pack(use_pickle=True)  # use_pickle allows custom objects
 ```
 
+With `use_pickle=False` a pickled value is not read either: `get()`, `get_by_id()` and the searches raise `PickleRefused`. See [Files you do not trust](kvault.md#files-you-do-not-trust).
+
 ## Utility Methods
 
 ```python

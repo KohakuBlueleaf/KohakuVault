@@ -133,10 +133,10 @@ impl _KVault {
         // Deserialization can invoke Python; release all cache/SQL locks and
         // end the snapshot before doing so. Missing is distinct from stored None.
         let default = default.unwrap_or_else(|| py.None());
-        values
-            .into_iter()
-            .map(|value| match value {
-                Some(value) => self.decode_result(py, value.as_slice()),
+        keys.iter()
+            .zip(values)
+            .map(|(key, value)| match value {
+                Some(value) => self.decode_result(py, key, value.as_slice()),
                 None => Ok(default.clone_ref(py)),
             })
             .collect()

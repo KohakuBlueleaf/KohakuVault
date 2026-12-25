@@ -122,7 +122,8 @@ impl _KVault {
         let rows = py.allow_threads(|| self.scan_page(prefix, limit, after, true))?;
         rows.into_iter()
             .map(|(key, value)| {
-                Ok((PyBytes::new(py, &key).unbind(), self.decode_result(py, &value)?))
+                let value = self.decode_result(py, &key, &value)?;
+                Ok((PyBytes::new(py, &key).unbind(), value))
             })
             .collect()
     }

@@ -8,6 +8,12 @@
 
 WAL and `synchronous=NORMAL` remain unchanged. Buffered acceptance, committed visibility and power-loss durability are different guarantees. Do not copy a live main database file without its committed WAL state; use a consistent backup.
 
+## New in 1.3.0
+
+- **`enable_auto_pack(use_pickle=False)` also refuses to read pickles.** Reading a pickled value raises the new `PickleRefused` (a `KohakuVaultError`) with its `key` and runs no code, in `KVault`, `TextVault` and `VectorKVault`. The flag used to govern writing only. Listing keys and deleting work; `KVault.pop()` leaves a refused value in place.
+- `del text_vault[key]` finds its row without decoding the value.
+- The default (`use_pickle=True`) reads and writes as before. 1.3.0 changes no storage format; files of 1.0.0 to 1.2.1 open unchanged.
+
 ## New in 1.2.0
 
 - Pure-Rust library crate support (`crate-type = ["cdylib", "rlib"]`): the `python` Cargo feature is now optional (`default = ["python", "schema-validation"]`), allowing Rust crates to depend on `kohakuvault` with `default-features = false` and zero Python linkage.

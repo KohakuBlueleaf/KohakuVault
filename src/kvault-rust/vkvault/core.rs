@@ -2,7 +2,7 @@
 
 use crate::common::read_pool::ReadPool;
 use crate::common::{open_connection, open_readonly_connection, reader_pool};
-use crate::kv::autopacker::AutoPacker;
+use crate::kv::autopacker::{AutoPacker, ValueKey};
 use crate::kv::header::EncodingType;
 use crate::vector_utils::{normalize_l2, py_to_vec_f32, vec_f32_to_blob, VectorType};
 use crate::vkvault::metrics::SimilarityMetric;
@@ -319,7 +319,12 @@ impl VectorKVault {
     /// Decode and deserialize value (EXACTLY SAME AS KVault)
     ///
     /// This method auto-decodes based on header if auto-pack is enabled
-    pub(crate) fn decode_and_deserialize(&self, py: Python<'_>, data: &[u8]) -> PyResult<PyObject> {
+    pub(crate) fn decode_and_deserialize(
+        &self,
+        py: Python<'_>,
+        key: ValueKey<'_>,
+        data: &[u8],
+    ) -> PyResult<PyObject> {
         // Check if auto-pack is enabled for auto-decoding
         let has_auto_pack = self.auto_packer.lock().is_some();
 
@@ -333,7 +338,7 @@ impl VectorKVault {
                 // Has header - auto-decode based on encoding type
                 let packer = *self.auto_packer.lock();
                 if let Some(packer) = packer {
-                    return packer.deserialize(py, &decoded_data, h.encoding);
+                    return packer.deserialize(py, &decoded_data, h.encoding, key);
                 }
             }
 

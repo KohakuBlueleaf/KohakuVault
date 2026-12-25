@@ -18,9 +18,34 @@ use crate::packer::{DataPacker, ElementType, PackerDType};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
+/// Where a stored value lies, for an error to name it.
+#[derive(Clone, Copy)]
+pub enum ValueKey<'a> {
+    Bytes(&'a [u8]),
+    Text(&'a str),
+    Id(i64),
+}
+
+/// The package's `PickleRefused` for the value at `key`.
+pub(crate) fn pickle_refused(py: Python<'_>, key: ValueKey<'_>) -> PyErr {
+    let error = py
+        .import("kohakuvault.errors")
+        .and_then(|errors| errors.getattr("PickleRefused"))
+        .and_then(|class| match key {
+            ValueKey::Bytes(key) => class.call1((PyBytes::new(py, key),)),
+            ValueKey::Text(key) => class.call1((key,)),
+            ValueKey::Id(id) => class.call1((id,)),
+        });
+    match error {
+        Ok(error) => PyErr::from_value(error),
+        Err(error) => error,
+    }
+}
+
 /// Auto-packer that detects type and serializes accordingly
 #[derive(Clone, Copy)]
 pub struct AutoPacker {
+    /// Whether pickles are written as a last resort, and read at all.
     pub use_pickle_fallback: bool,
 }
 
@@ -203,12 +228,13 @@ impl AutoPacker {
 
     /// Deserialize based on encoding type
     ///
-    /// Returns actual Python object (not bytes!)
+    /// Returns actual Python object (not bytes!). `key` names the value in an error.
     pub fn deserialize(
         &self,
         py: Python,
         data: &[u8],
         encoding: EncodingType,
+        key: ValueKey<'_>,
     ) -> PyResult<PyObject> {
         match encoding {
             EncodingType::Raw => {
@@ -284,6 +310,9 @@ impl AutoPacker {
                 packer.unpack_impl(py, data, 0)
             }
             EncodingType::Pickle => {
+                if !self.use_pickle_fallback {
+                    return Err(pickle_refused(py, key));
+                }
                 let pickle = py.import("pickle")?;
                 let unpickled = pickle.call_method1("loads", (PyBytes::new(py, data),))?;
                 Ok(unpickled.into())

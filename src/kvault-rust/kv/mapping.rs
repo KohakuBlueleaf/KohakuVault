@@ -4,6 +4,7 @@ use pyo3::prelude::*;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::sync::{atomic::Ordering, Arc};
 
+use super::autopacker::{pickle_refused, ValueKey};
 use super::{_KVault, cache::SharedValue, ops::to_key_bytes};
 use crate::common::VaultError;
 
@@ -39,7 +40,8 @@ impl _KVault {
     pub(crate) fn pop_impl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<PyObject> {
         self.ensure_writable()?;
         let key = to_key_bytes(py, key)?;
-        let value = py.allow_threads(|| -> Result<Option<SharedValue>, VaultError> {
+        let packer = *self.auto_packer.lock().unwrap();
+        let (value, refused) = py.allow_threads(|| -> Result<_, VaultError> {
             let _mutation = self.mutation_gate.write().unwrap();
             self.ensure_open()?;
             let mut conn = self.connection()?;
@@ -52,15 +54,25 @@ impl _KVault {
                     .optional()?
                     .map(Arc::new),
             };
+            // A value that may not be read stays where it is.
+            if value
+                .as_ref()
+                .is_some_and(|value| Self::refuses(packer, value))
+            {
+                return Ok((value, true));
+            }
             if value.is_some() {
                 tx.execute(&format!("DELETE FROM {} WHERE key=?1", self.table), [&key])?;
             }
             tx.commit()?;
             self.remove_pending(&key);
-            Ok(value)
+            Ok((value, false))
         })?;
+        if refused {
+            return Err(pickle_refused(py, ValueKey::Bytes(&key)));
+        }
         match value {
-            Some(value) => self.decode_result(py, &value),
+            Some(value) => self.decode_result(py, &key, &value),
             None => Err(pyo3::exceptions::PyKeyError::new_err("Key not found")),
         }
     }
@@ -87,7 +99,7 @@ impl _KVault {
             })
         })?;
         if let Some(value) = existing {
-            return self.decode_result(py, &value);
+            return self.decode_result(py, &key, &value);
         }
         self.ensure_writable()?;
         let encoded = Arc::new(self.pack_value(py, default.bind(py))?);
@@ -120,6 +132,6 @@ impl _KVault {
             tx.commit()?;
             Ok(encoded)
         })?;
-        self.decode_result(py, &value)
+        self.decode_result(py, &key, &value)
     }
 }

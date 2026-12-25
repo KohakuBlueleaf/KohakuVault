@@ -32,6 +32,22 @@ class InvalidArgument(KohakuVaultError):
     """Invalid user input (types, ranges, etc.)."""
 
 
+class PickleRefused(KohakuVaultError):
+    """The value is a pickle, and this vault was told not to read any.
+
+    ``key`` is the key of a ``KVault`` value, or the row ID (for ``TextVault.get``
+    the text) of a ``TextVault`` or ``VectorKVault`` value.
+    """
+
+    def __init__(self, key: bytes | str | int):
+        super().__init__(
+            f"The value of {key!r} is a pickle, and reading a pickle can run code. "
+            "Auto-pack is enabled with use_pickle=False here; if you trust this file, "
+            "call enable_auto_pack(use_pickle=True) and read it again."
+        )
+        self.key = key
+
+
 class IoError(KohakuVaultError):
     """I/O error while reading/writing from Python streams."""
 

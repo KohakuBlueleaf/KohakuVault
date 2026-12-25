@@ -6,6 +6,7 @@ use pyo3::types::PyBytes;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use super::core::VectorKVault;
+use crate::kv::autopacker::ValueKey;
 
 fn sql_error(error: rusqlite::Error) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
@@ -73,7 +74,8 @@ impl VectorKVault {
         })?;
         let (vector, value) =
             result.ok_or_else(|| PyRuntimeError::new_err(format!("ID {id} not found")))?;
-        Ok((PyBytes::new(py, &vector).unbind(), self.decode_and_deserialize(py, &value)?))
+        let value = self.decode_and_deserialize(py, ValueKey::Id(id), &value)?;
+        Ok((PyBytes::new(py, &vector).unbind(), value))
     }
 
     pub fn delete(&self, id: i64) -> PyResult<()> {

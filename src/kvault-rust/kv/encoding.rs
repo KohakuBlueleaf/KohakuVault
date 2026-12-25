@@ -3,6 +3,7 @@
 //! Provides methods to encode/decode values with optional headers.
 
 use super::_KVault;
+use super::autopacker::{AutoPacker, ValueKey};
 use super::header::{EncodingType, Header, HEADER_SIZE};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyMemoryView};
@@ -39,16 +40,35 @@ impl _KVault {
     }
 
     /// Decode a borrowed value without copying its payload into another Vec.
-    pub(crate) fn decode_result(&self, py: Python<'_>, bytes: &[u8]) -> PyResult<PyObject> {
+    pub(crate) fn decode_result(
+        &self,
+        py: Python<'_>,
+        key: &[u8],
+        bytes: &[u8],
+    ) -> PyResult<PyObject> {
         let packer = *self.auto_packer.lock().unwrap();
         if let Some(packer) = packer {
             if let Some(header) =
                 Header::decode(bytes).map_err(pyo3::exceptions::PyValueError::new_err)?
             {
-                return packer.deserialize(py, &bytes[HEADER_SIZE..], header.encoding);
+                return packer.deserialize(
+                    py,
+                    &bytes[HEADER_SIZE..],
+                    header.encoding,
+                    ValueKey::Bytes(key),
+                );
             }
         }
         Ok(PyBytes::new(py, bytes).into())
+    }
+
+    /// Whether decoding `bytes` with `packer` would be refused as a pickle.
+    pub(crate) fn refuses(packer: Option<AutoPacker>, bytes: &[u8]) -> bool {
+        packer.is_some_and(|packer| !packer.use_pickle_fallback)
+            && matches!(
+                Header::decode(bytes),
+                Ok(Some(header)) if header.encoding == EncodingType::Pickle
+            )
     }
 
     /// Encode value with header if headers are enabled and encoding is not Raw

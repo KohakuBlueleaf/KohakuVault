@@ -13,7 +13,14 @@ Features:
 from importlib.metadata import version as _distribution_version
 
 from .column_proxy import Column, ColumnVault, VarSizeColumn
-from .errors import DatabaseBusy, InvalidArgument, IoError, KohakuVaultError, NotFound
+from .errors import (
+    DatabaseBusy,
+    InvalidArgument,
+    IoError,
+    KohakuVaultError,
+    NotFound,
+    PickleRefused,
+)
 from .proxy import KVault
 from .text_proxy import TextVault
 from .vector_proxy import VectorKVault
@@ -59,6 +66,7 @@ __all__ = [
     "DatabaseBusy",
     "InvalidArgument",
     "IoError",
+    "PickleRefused",
     "_CSBTREE_AVAILABLE",
     "_DATAPACKER_AVAILABLE",
 ]

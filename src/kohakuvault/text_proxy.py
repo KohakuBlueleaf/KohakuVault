@@ -371,7 +371,9 @@ class TextVault:
         Parameters
         ----------
         use_pickle : bool, default=True
-            Allow pickle for custom objects as last resort
+            Write custom objects as pickles, as a last resort, and read pickles.
+            If False, reading a pickled value raises ``PickleRefused`` and runs no
+            code; listing keys and deleting still work.
         """
         try:
             self._vault.enable_auto_pack(use_pickle)
@@ -464,6 +466,8 @@ class TextVault:
         """
         try:
             return self.get(key)
+        except E.PickleRefused:
+            raise
         except (E.NotFound, E.KohakuVaultError) as ex:
             raise KeyError(key) from ex
 
@@ -483,10 +487,9 @@ class TextVault:
         """
         # Find the document with exact match
         try:
-            results = self._vault.search(f'"{key}"', 1, None)
-            if not results:
+            doc_id = self._vault.best_match(f'"{key}"')
+            if doc_id is None:
                 raise KeyError(key)
-            doc_id = results[0][0]
             self.delete(doc_id)
         except Exception as ex:
             if isinstance(ex, KeyError):

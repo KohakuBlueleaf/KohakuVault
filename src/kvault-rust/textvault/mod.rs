@@ -120,6 +120,15 @@ impl _TextVault {
         self.inner.search(py, query, k, column, escape)
     }
 
+    /// Get the ID of the best match of a literal query, without reading its value
+    ///
+    /// Returns:
+    ///     int | None: Row ID, None without a match
+    #[pyo3(signature = (query))]
+    fn best_match(&self, py: Python<'_>, query: &str) -> PyResult<Option<i64>> {
+        py.allow_threads(|| self.inner.best_match(query))
+    }
+
     /// Search and return documents with their text content
     ///
     /// Returns:
