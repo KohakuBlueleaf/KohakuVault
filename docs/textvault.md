@@ -120,6 +120,27 @@ tv.search("mach*", escape=False)               # Prefix matching
 tv.search("NEAR(hello world, 5)", escape=False) # Proximity search
 ```
 
+### Chinese, Japanese, Korean
+
+These are written without spaces, so each character is a word of its own in the index, and any part of a sentence finds it:
+
+```python
+tv.insert("生態瓶裡的生物會自己合作", 1)
+tv.search("合作")        # finds it
+tv.search("作合")        # does not: the order counts
+```
+
+To do so the table holds a zero-width space (U+200B) beside each such character. It is taken out of every text and snippet that is returned; only a program that reads the table with SQL sees it.
+
+This is a property of the table, given when it is made:
+
+```python
+TextVault("a.db").words                      # "cjk" for a new table
+TextVault("b.db", words="plain")             # as FTS5 breaks it: a run of characters is one word
+```
+
+A table made before 1.4.0 stays `"plain"` and its results do not change. To search it by parts, insert its texts into a new table. If the program itself had put U+200B between the characters, open the existing table with `words="cjk"`: nothing is broken up twice, and nothing has to be built again.
+
 ## CRUD Operations
 
 ### Insert
@@ -225,7 +246,8 @@ tv.count()                 # Same as len()
 tv.count_matches("query")  # Count matching documents
 tv.exists(doc_id)          # Check if ID exists
 doc_id in tv               # Same as exists()
-tv.info()                  # {"table": "...", "columns": [...], "count": N}
+tv.info()                  # {"table": "...", "columns": [...], "words": "cjk", "count": N}
+tv.close()                 # Let go of the file; also at the end of `with TextVault(...) as tv:`
 tv.columns                 # ["content"] or ["title", "body", "tags"]
 tv.keys(limit=100, offset=0)  # Paginated list of rowids
 tv.clear()                 # Delete all documents

@@ -113,6 +113,8 @@ kv.flush_cache()
 
 - Values larger than `cap_bytes` bypass the cache unless an enabled cache is locked; then the write raises `DatabaseBusy` before changing storage. A successful bypass supersedes the earlier pending value for that key.
 - `flush_cache()` only clears dirty entries after its transaction commits. A failed flush leaves the batch cached and readable so the caller can retry; `flush_cache()` and `disable_cache()` do not automatically retry failures.
+- `enable_cache(deletions=True)` lets `delete()` wait in the cache like a write; it still says whether there was something to delete. `waiting_keys()` lists the keys that wait. To let several tables wait for one common commit see [Rows that wait](vault.md#rows-that-wait).
+- `close(discard=True)` gives up what waits and writes nothing more, for a drive that is gone.
 - `disable_cache()` flushes and removes the cache as one synchronized operation. Concurrent successful writes survive the transition. Calling it while `lock_cache()` is active raises `DatabaseBusy` and keeps the cache enabled; retry after leaving the context.
 - Nested `lock_cache()` contexts suppress publication of new flush batches until the last context exits. An already in-flight batch may still commit; entering the context does not wait for or undo it. A flush waiting for the writer connection rechecks the flag before publishing a batch. This is not a database transaction and does not prevent other callers from writing. A full locked cache raises `DatabaseBusy`; leave the context and flush before retrying.
 - Capacity counts key/value bytes in both pending and in-flight batches, not total process memory or container overhead. Cache-pressure writers wait for the serialized flush or receive its error. Readers can inspect immutable in-flight values while SQLite is busy. Failed flush recovery keeps newer pending replacements rather than restoring old values over them.
@@ -142,6 +144,12 @@ with KVault("app.db", read_only=True) as reader:
 ```
 
 `limit=None` means no total cap. `batch_size` controls query size, not the total number yielded. `items()` fetches values alongside keys rather than running an extra query for every value. Batches are row-bounded, not byte-bounded; use smaller batches for large values. Prefix scans support arbitrary bytes, including empty and all-0xff prefixes.
+
+A value that cannot be read ends `items()` and `values()` with its error. With `on_unreadable` it is left out and reported instead; an exception raised by the callback ends the read:
+
+```python
+rows = dict(kv.items(on_unreadable=lambda key, error: log(key, error)))
+```
 
 Iteration uses keyset pagination with a fresh snapshot per page. It is not a single immutable snapshot under concurrent mutation. The current handle's pending cache entries are included; another handle sees them only after commit. Cached overwrites replace the existing pending value, and deleting a pending key does not resurrect it at flush.
 
@@ -184,6 +192,7 @@ Missing indexed keys and `pop()` without a default raise `KeyError`; closed/inva
 
 ## Interop Patterns
 
+- **Several tables of one file** – open them by path as before, or take them from one `Vault` and write them as one with `vault.batch()`; see [One File, Many Tables](vault.md).
 - **Share the DB with ColumnVault** – pass a `KVault` instance to `ColumnVault(kv)` to reuse its database file when mixing blobs and typed columns.
 - **Metadata + Blobs** – keep large binary payloads in `KVault` while storing structured metadata in MessagePack columns.
 - **Vector Pipelines** – auto-pack stores numpy arrays directly; pair this with `VectorKVault` for similarity search when you need indexing.

@@ -61,6 +61,7 @@ kv.close()
 ## Why this exists
 - **Embedded reader/writer access** – SQLite WAL permits independent readers alongside one active writer, without a database service. Runtime `-wal`/`-shm` sidecars are normal; use a consistent backup rather than copying a live main file alone.
 - **Buffer-oriented columns** – Fixed-width arrays and tensor batches stay contiguous. Variable records use payload/offset blocks. Small reads fetch the requested BLOB ranges instead of materializing whole chunks.
+- **Several tables written as one** – `with Vault(path).batch():` commits key-value, text, vector and column writes together or not at all. All handles of one file share one connection and one page cache.
 - **Complete iteration** – KV iteration is unlimited by default and paginated internally. `limit` is an optional total cap; `batch_size` controls query size.
 - **Auto-packed KV everywhere** – `KVault` (BoringDB-inspired) automatically serializes dict/list/numpy values and keeps raw bytes untouched; every key-value interaction goes through this pipeline.
 - **Write caches and native batches** – Vault- and column-level caches batch inserts; `put_many()` commits an explicit KV batch atomically. Pending/in-flight cache reads do not wait for SQLite flush I/O.
@@ -128,6 +129,7 @@ New KV batch APIs additionally write/read 10k raw values in **12.596/7.781 ms**;
 
 - [Changes and migration notes](docs/changes.md) – breaking behavior, new APIs, and compatibility
 - [Documentation index](docs/README.md)
+- [One File, Many Tables](docs/vault.md) – `Vault`, batches over several tables, compression
 - [KVault Guide](docs/kvault.md)
 - [TextVault Guide](docs/textvault.md) – Full-text search with BM25 ranking
 - [ColumnVault Guide](docs/columnvault.md)

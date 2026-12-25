@@ -8,6 +8,7 @@ Use this index to navigate the guides that ship with the repository. Each page i
 - [`examples/kvault_demo.py`](../examples/kvault_demo.py) – atomic batches, typed mapping helpers, transactional streams, and independent readers.
 
 ## Core Guides
+- [One File, Many Tables](vault.md) – `Vault`, writing several tables as one, shared openings, waiting rows, compression.
 - [KVault Guide](kvault.md) – dict-like storage, atomic native batches, pending/in-flight caching, transactional streaming, and retry semantics.
 - [TextVault Guide](textvault.md) – full-text search with FTS5 BM25 ranking, ideal for RAG pipelines.
 - [Column Storage Design](columnar_storage.md) – physical format, buffer paths, transactions, and compatibility boundaries.

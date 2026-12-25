@@ -9,6 +9,7 @@ KohakuVault combines Python APIs, a Rust/PyO3 extension, and SQLite persistence.
 | Public APIs | `src/kohakuvault/*_proxy.py`, `proxy.py` | Mapping/column/search interfaces, validation, batching, lifecycle |
 | Column codecs | `column_codec.py` | Contiguous numeric/tensor buffers and generic record conversion |
 | Native storage | `src/kvault-rust/kv/`, `col/`, `vkvault/`, `textvault/` | Transactions, BLOB I/O, SQL queries, native serialization |
+| One file, one opening | `common/opening/`, `vault.rs`, `batch.py`, `vault.py` | Who shares a connection, whose turn it is, batches, waiting rows, notices of commits |
 | Shared infrastructure | `common/`, `common/read_pool.rs` | Connection setup and read snapshots |
 | KV buffering/batches | `kv/cache.rs`, `kv/batch.rs` | Pending/in-flight ownership, explicit native bulk calls |
 | Durable substrate | SQLite and sqlite-vec | Persistence, locking, recovery, vector-table representation |
@@ -30,17 +31,23 @@ Columns use a replacement format with an independent version marker:
 
 Mutable directory metadata is deliberately separate from payload rows. Fixed blocks are addressed arithmetically; variable blocks use a row-position index. Both use bounded preallocation rather than repeated persistent BLOB growth. The old `col_*` format is not migrated, read, or deleted. See [column storage design](columnar_storage.md) for details.
 
+`kvault_col_format` aside, one small table `kohakuvault_meta` keeps what a table was made with: `compress:<table>` and `words:<table>`. A table without such a mark is not compressed, and its text is broken into words by FTS5 alone. A compressed value carries header version 2 and is decoded by its header, whatever the table is set to.
+
 TextVault retains its FTS5 tables and existing value encodings. Standalone CSBTree/SkipList containers remain independent in-process utilities, not persistent column indexes.
 
 ## Connections and concurrency
+
+A registry in the process maps the identity of a file (volume and file number) and its mode (read-only, without a write-ahead log) to one `Opening`: the writer connection, the reader pool and a gate that says whose turn it is to write. Every handle holds one reference to it; the last one closes it. An opening whose file was replaced, or that met an I/O error, leaves the registry, so that new handles open the file afresh.
+
+A write takes the gate, then the writer connection, for the length of one transaction. A batch keeps the gate from its `BEGIN IMMEDIATE` to its end and is known by thread and task, so that writes of its own pass and all others wait. Reads of the batch's owner use the writer connection, all others the reader pool. Each step inside a batch that consists of several statements has a savepoint. If SQLite has ended the transaction by itself (a full disk, an I/O error) the batch is marked as failed and refuses everything after it. Column handles take the gate before their own lock.
 
 File-backed KV point reads/scans, column reads, and vector queries use independent read-only connections. By default each pool retains at most eight idle connections; KV exposes `reader_idle_limit` and `reader_cache_kb` (8 MiB per reader by default), and propagates `mmap_size`. Idle retention does not cap active readers; the pool lock is not held while executing a query. Single-statement KV point queries use SQLite's implicit statement snapshot; explicit read transactions cover multi-step metadata/payload and bulk accesses. `reader_pool_stats()` reports idle SQLite cache allocations, excluding mmap, active leases and Python memory. In-memory stores retain a single connection and serialize access.
 
 `read_only=True` is available for KVault, ColumnVault, and VectorKVault. It opens an existing database without schema creation or journal-mode changes. SQLite work on the new read/write paths releases the GIL. Python result decoding occurs after a read snapshot is released. sqlite-vec extension registration is guarded by a process-wide `Once`.
 
-Writes remain serialized by SQLite. Column appends and vector compound mutations use an immediate transaction, acquiring the writer reservation before reading mutable positions/references. A separate writer connection allows existing readers to proceed under WAL. There is no external daemon, distributed writer, cross-interface transaction API, or custom recovery mechanism.
+Writes remain serialized by SQLite. Column appends and vector compound mutations use an immediate transaction, acquiring the writer reservation before reading mutable positions/references. A separate writer connection allows existing readers to proceed under WAL. There is no external daemon, distributed writer, or custom recovery mechanism.
 
-KV stream writes allocate, copy, validate and commit in one immediate transaction. File-backed stream reads use a pooled connection and one snapshot; slow sinks can retain WAL pages. Callback reentry into the same vault is rejected. Known-size streams do not replay consumed callbacks on errors. Sharing a file across vault interfaces does not imply sharing a transaction or an in-memory SQLite connection.
+KV stream writes allocate, copy, validate and commit in one immediate transaction. File-backed stream reads use a pooled connection and one snapshot; slow sinks can retain WAL pages. Callback reentry into the same vault is rejected. Known-size streams do not replay consumed callbacks on errors. Handles of one file share a transaction only inside a batch, and `:memory:` handles share a database only through one `Vault`.
 
 ## Caches and iteration
 

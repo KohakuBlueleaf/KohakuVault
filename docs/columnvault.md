@@ -89,7 +89,7 @@ Each native read uses one short snapshot for metadata and payloads. File-backed 
 
 A batch iterator captures an initial end row but reads each batch in a fresh snapshot. It is not an immutable snapshot across concurrent updates/deletions; append-only consumption is the intended case. SQLite still has one active write transaction. Direct appends acquire that reservation before reading append positions.
 
-There is no public multi-column transaction API. Do not perform concurrent structural read-modify-write operations on the same column. `ColumnVault(kv)` shares a file path, not the KV connection or transaction; `:memory:` handles therefore do not share a database.
+To write several columns, or columns and other tables, as one, use [`Vault.batch()`](vault.md#batches). Rows that wait in a column's cache when a batch begins are written with it, and wait again if it is taken back. Do not perform concurrent structural read-modify-write operations on the same column. `ColumnVault(kv)` takes the file path of `kv`; two `:memory:` handles do not share a database, the tables of one `Vault(":memory:")` do.
 
 ## Cache and lifecycle
 

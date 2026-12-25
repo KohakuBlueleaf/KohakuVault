@@ -8,6 +8,21 @@
 
 WAL and `synchronous=NORMAL` remain unchanged. Buffered acceptance, committed visibility and power-loss durability are different guarantees. Do not copy a live main database file without its committed WAL state; use a consistent backup.
 
+## New in 1.4.0
+
+- **Handles of one file in one process share one opening** (writer connection, readers, page cache), without a change to the program. Ten tables of one file hold the handles and the memory of one. See [One File, Many Tables](vault.md#sharing-one-opening) for when they do not share.
+- **`Vault(path)`** hands out the tables of a file, and **`with vault.batch():`** writes into several of them as one: all of it or nothing, also after a killed process.
+- `DatabaseBusy.holder` names thread, task and line of a batch in the way. `BatchFailed` is new: nothing of the batch was written.
+- **Chinese, Japanese and Korean text is found by any part of it** in new `TextVault` tables. Existing tables keep their way of breaking text into words; `TextVault.words` says which it is. See [Chinese, Japanese, Korean](textvault.md#chinese-japanese-korean).
+- **`compress=True`** stores the values of a table compressed. Off by default. See [Compressed values](vault.md#compressed-values).
+- `KVault.items()` and `values()` take `on_unreadable=`, called with the key and the error of each value that cannot be read, in place of ending the whole read.
+- `KVault.enable_cache(deletions=True)` lets deletions wait like writes; `waiting_keys()` lists what waits; `close(discard=True)` gives it up.
+- `TextVault` has `close()`, `read_only=` and works as a context manager.
+
+**Files.** Tables written by 1.0.0 to 1.3.0 open unchanged, and those releases open files of 1.4.0, with two limits. A compressed value raises `Unsupported header version: 2` in them. In a new text table they find Latin words as before, but not Chinese, Japanese or Korean, show a zero-width space (U+200B) beside each such character, and add text that 1.4.0 finds only by whole runs. Pass `words="plain"` for a table that older releases go on using.
+
+**What a program may notice.** Two handles of one file used by the same thread no longer block each other. Cache sizes given to several handles of one file are not added up; the largest counts. The size of the page cache is therefore one per file, not one per table.
+
 ## New in 1.3.0
 
 - **`enable_auto_pack(use_pickle=False)` also refuses to read pickles.** Reading a pickled value raises the new `PickleRefused` (a `KohakuVaultError`) with its `key` and runs no code, in `KVault`, `TextVault` and `VectorKVault`. The flag used to govern writing only. Listing keys and deleting work; `KVault.pop()` leaves a refused value in place.
