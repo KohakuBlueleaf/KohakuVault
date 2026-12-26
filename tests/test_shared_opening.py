@@ -33,6 +33,14 @@ def _open_files(path):
         for handle in os.listdir("/proc/self/fd"):
             with contextlib.suppress(OSError):
                 names.append(os.readlink(f"/proc/self/fd/{handle}"))
+    elif sys.platform == "darwin":
+        import fcntl
+
+        names = []
+        for handle in range(3, 4096):
+            with contextlib.suppress(OSError):
+                name = fcntl.fcntl(handle, fcntl.F_GETPATH, bytes(1024))
+                names.append(name.split(b"\0")[0].decode())
     else:
         pytest.skip("this system does not tell")
     return sum(os.path.basename(name).startswith(path.name) for name in names)
