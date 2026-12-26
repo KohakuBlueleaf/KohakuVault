@@ -254,7 +254,7 @@ jobs:
           echo "PYO3_CROSS_PYTHON_VERSION=3.13"  >> "$GITHUB_ENV"
           # Explicit ``-L`` so the linker finds libpython3.13.so even
           # after maturin's internal PYO3_CROSS_LIB_DIR override.
-          echo "RUSTFLAGS=-L native=$LIB_DIR"    >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LIB_DIR -C link-arg=-Wl,-z,max-page-size=16384" >> "$GITHUB_ENV"
 
       - name: Build Android wheel via maturin
         uses: PyO3/maturin-action@v1

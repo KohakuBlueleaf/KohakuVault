@@ -141,7 +141,7 @@ jobs:
           }
           echo "PYO3_CROSS_LIB_DIR=$LIB_DIR"    >> "$GITHUB_ENV"
           echo "PYO3_CROSS_PYTHON_VERSION=3.13" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-L native=$LIB_DIR"   >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LIB_DIR -C link-arg=-Wl,-z,max-page-size=16384" >> "$GITHUB_ENV"
       - name: Cross-compile via maturin
         uses: PyO3/maturin-action@v1
         env:
