@@ -14,7 +14,7 @@ use crate::common::VaultError;
 
 type RawItems = Vec<(Vec<u8>, SharedValue)>;
 /// Rows that could be read, and the key of the last one looked at if more may follow.
-pub(crate) type ReadablePage = (Vec<(Py<PyBytes>, PyObject)>, Option<Py<PyBytes>>);
+pub(crate) type ReadablePage = (Vec<(Py<PyBytes>, Py<PyAny>)>, Option<Py<PyBytes>>);
 
 fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
@@ -103,7 +103,7 @@ impl _KVault {
     ) -> PyResult<Vec<Py<PyBytes>>> {
         let prefix = prefix.map(|value| to_key_bytes(py, value)).transpose()?;
         let after = after.map(|value| to_key_bytes(py, value)).transpose()?;
-        let rows = py.allow_threads(|| self.scan_page(prefix, limit, after, false))?;
+        let rows = py.detach(|| self.scan_page(prefix, limit, after, false))?;
         Ok(rows
             .into_iter()
             .map(|(key, _)| PyBytes::new(py, &key).unbind())
@@ -116,10 +116,10 @@ impl _KVault {
         prefix: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         after: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Vec<(Py<PyBytes>, PyObject)>> {
+    ) -> PyResult<Vec<(Py<PyBytes>, Py<PyAny>)>> {
         let prefix = prefix.map(|value| to_key_bytes(py, value)).transpose()?;
         let after = after.map(|value| to_key_bytes(py, value)).transpose()?;
-        let rows = py.allow_threads(|| self.scan_page(prefix, limit, after, true))?;
+        let rows = py.detach(|| self.scan_page(prefix, limit, after, true))?;
         rows.into_iter()
             .map(|(key, value)| {
                 let value = self.values.unpack(py, ValueKey::Bytes(&key), &value)?;
@@ -138,7 +138,7 @@ impl _KVault {
     ) -> PyResult<ReadablePage> {
         let prefix = prefix.map(|value| to_key_bytes(py, value)).transpose()?;
         let after = after.map(|value| to_key_bytes(py, value)).transpose()?;
-        let rows = py.allow_threads(|| self.scan_page(prefix, limit, after, true))?;
+        let rows = py.detach(|| self.scan_page(prefix, limit, after, true))?;
         let last = rows.last().filter(|_| Some(rows.len()) == limit);
         let last = last.map(|(key, _)| PyBytes::new(py, key).unbind());
 

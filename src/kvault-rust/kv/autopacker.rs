@@ -102,10 +102,10 @@ impl AutoPacker {
         if obj.is_exact_instance_of::<PyDict>() || obj.is_exact_instance_of::<PyList>() {
             return self.serialize_container(py, obj);
         }
-        if let Ok(real) = obj.downcast_exact::<PyFloat>() {
+        if let Ok(real) = obj.cast_exact::<PyFloat>() {
             return self.serialize_number(py, Number::Real(real.value()), real);
         }
-        if let Ok(text) = obj.downcast_exact::<PyString>() {
+        if let Ok(text) = obj.cast_exact::<PyString>() {
             if let Ok(text) = text.to_cow() {
                 return Ok((text.into_owned().into_bytes(), EncodingType::Utf8String));
             }
@@ -238,7 +238,7 @@ impl AutoPacker {
     ) -> PyResult<(Vec<u8>, EncodingType)> {
         // Get shape (not used since we use arbitrary shape format, but needed to validate)
         let shape_obj = obj.getattr("shape")?;
-        let shape_tuple = shape_obj.downcast::<pyo3::types::PyTuple>()?;
+        let shape_tuple = shape_obj.cast::<pyo3::types::PyTuple>()?;
         let _shape: Vec<usize> = shape_tuple
             .iter()
             .map(|x| x.extract::<usize>())
@@ -295,7 +295,7 @@ impl AutoPacker {
         data: &[u8],
         encoding: EncodingType,
         key: ValueKey<'_>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         match encoding {
             EncodingType::Raw => {
                 // Return as bytes

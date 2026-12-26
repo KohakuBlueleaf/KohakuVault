@@ -139,7 +139,7 @@ impl _KVault {
             },
             synchronous: synchronous_of(synchronous)?,
         };
-        _py.allow_threads(|| {
+        _py.detach(|| {
             let (opening, patience) = opening_for(path, given, wish)?;
             let compressed = Self::prepare_table(&opening, patience, table, compress)?;
             let waiting = Arc::new(Waiting::new(table));
@@ -170,7 +170,7 @@ impl _KVault {
     fn enable_headers(&self, py: Python<'_>) -> PyResult<()> {
         self.check_stream_reentry()?;
         self.values.set_headers(true);
-        Ok(py.allow_threads(|| self.register_feature(meta::KV_FEATURE_HEADERS))?)
+        Ok(py.detach(|| self.register_feature(meta::KV_FEATURE_HEADERS))?)
     }
 
     /// Disable header format (return to raw bytes mode)
@@ -210,7 +210,7 @@ impl _KVault {
     fn enable_auto_pack(&self, py: Python<'_>, use_pickle: bool) -> PyResult<()> {
         self.check_stream_reentry()?;
         self.values.enable_auto_pack(use_pickle);
-        Ok(py.allow_threads(|| self.register_feature(meta::KV_FEATURE_AUTO_PACK))?)
+        Ok(py.detach(|| self.register_feature(meta::KV_FEATURE_AUTO_PACK))?)
     }
 
     /// Disable auto-packing (return to bytes-only mode)
@@ -246,7 +246,7 @@ impl _KVault {
         if cap_bytes == 0 || flush_threshold == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err("cache sizes must be positive"));
         }
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             self.with_nothing_waiting("cannot reset a locked nonempty cache", |cache| {
                 let mut new = KvCache::new(cap_bytes, flush_threshold.min(cap_bytes));
                 new.deletions = deletions;
@@ -262,7 +262,7 @@ impl _KVault {
     #[pyo3(signature = (discard=false))]
     fn finish_close(&self, py: Python<'_>, discard: bool) -> PyResult<()> {
         self.check_stream_reentry()?;
-        Ok(py.allow_threads(|| -> Result<(), VaultError> {
+        Ok(py.detach(|| -> Result<(), VaultError> {
             if self.closed.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -290,7 +290,7 @@ impl _KVault {
     /// Disable cache (auto-flushes first).
     fn disable_cache(&self, py: Python<'_>) -> PyResult<()> {
         self.check_stream_reentry()?;
-        Ok(py.allow_threads(|| -> Result<(), VaultError> {
+        Ok(py.detach(|| -> Result<(), VaultError> {
             self.ensure_open()?;
             if !self.waiting.is_enabled() {
                 return Ok(());
@@ -309,12 +309,12 @@ impl _KVault {
     /// # Returns
     /// Number of entries flushed
     fn flush_cache(&self, _py: Python<'_>) -> PyResult<usize> {
-        Ok(_py.allow_threads(|| self.flush_waiting()?.all())?)
+        Ok(_py.detach(|| self.flush_waiting()?.all())?)
     }
 
     /// Keys whose row or deletion waits for its commit.
     fn waiting_keys(&self, py: Python<'_>) -> Vec<Py<PyBytes>> {
-        let keys = py.allow_threads(|| {
+        let keys = py.detach(|| {
             let cache = self.waiting.cache.lock().unwrap();
             cache.as_ref().map(KvCache::keys).unwrap_or_default()
         });
@@ -326,7 +326,7 @@ impl _KVault {
     /// Vacuum & optimize (blocks writer).
     fn optimize(&self, _py: Python<'_>) -> PyResult<()> {
         self.ensure_writable()?;
-        Ok(_py.allow_threads(|| {
+        Ok(_py.detach(|| {
             self.opening()?.outside_batches(self.patience, |conn| {
                 Ok(conn.execute_batch("PRAGMA optimize; VACUUM;")?)
             })
@@ -335,7 +335,7 @@ impl _KVault {
 
     /// Get number of keys in the store.
     fn len(&self, py: Python<'_>) -> PyResult<i64> {
-        Ok(py.allow_threads(|| -> Result<i64, VaultError> {
+        Ok(py.detach(|| -> Result<i64, VaultError> {
             self.ensure_open()?;
             let opening = self.opening()?;
             let waiting = self.waiting_page(&opening, None, None, None).map;
@@ -355,7 +355,7 @@ impl _KVault {
 
     /// Native diagnostic snapshot: pending entries, in-flight entries, total payload bytes.
     fn cache_stats(&self, py: Python<'_>) -> (usize, usize, usize) {
-        py.allow_threads(|| {
+        py.detach(|| {
             let cache = self.waiting.cache.lock().unwrap();
             cache.as_ref().map_or((0, 0, 0), KvCache::stats)
         })
@@ -364,7 +364,7 @@ impl _KVault {
     /// Set cache lock status (for Python lock_cache() context manager).
     fn set_cache_locked(&self, py: Python<'_>, locked: bool) -> PyResult<()> {
         self.check_stream_reentry()?;
-        py.allow_threads(|| {
+        py.detach(|| {
             // Serialize with batch publication; an already active batch may finish.
             let _guard = self.waiting.cache.lock().unwrap();
             self.waiting.locked.store(locked, Ordering::Relaxed);
@@ -379,7 +379,7 @@ impl _KVault {
     /// Success indicator (0 on success)
     fn checkpoint_wal(&self, py: Python<'_>) -> PyResult<i64> {
         self.check_stream_reentry()?;
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             self.opening()?
                 .outside_batches(self.patience, checkpoint_wal)
         })?)
@@ -405,8 +405,8 @@ impl _KVault {
         &self,
         py: Python<'_>,
         keys: &Bound<'_, PyAny>,
-        default: Option<PyObject>,
-    ) -> PyResult<Vec<PyObject>> {
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
         self.get_many_impl(py, keys, default)
     }
 
@@ -414,7 +414,7 @@ impl _KVault {
         self.clear_impl(py)
     }
 
-    fn pop(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn pop(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.pop_impl(py, key)
     }
 
@@ -423,18 +423,18 @@ impl _KVault {
         &self,
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
-        default: Option<PyObject>,
-    ) -> PyResult<PyObject> {
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
         self.setdefault_impl(py, key, default.unwrap_or_else(|| py.None()))
     }
 
     fn reader_pool_stats(&self, py: Python<'_>) -> PyResult<(usize, i64)> {
         self.ensure_open()?;
         let opening = self.opening()?;
-        Ok(py.allow_threads(|| opening.reader_stats()))
+        Ok(py.detach(|| opening.reader_stats()))
     }
 
-    fn get(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn get(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.get_impl(py, key)
     }
 
@@ -464,7 +464,7 @@ impl _KVault {
         prefix: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         after: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Vec<(Py<PyBytes>, PyObject)>> {
+    ) -> PyResult<Vec<(Py<PyBytes>, Py<PyAny>)>> {
         self.scan_items_page(py, prefix, limit, after)
     }
 

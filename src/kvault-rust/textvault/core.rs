@@ -172,7 +172,7 @@ impl TextVault {
         dict.set_item("table", &self.table)?;
         dict.set_item("columns", &self.columns)?;
         dict.set_item("words", self.words.name())?;
-        dict.set_item("count", py.allow_threads(|| self.count())?)?;
+        dict.set_item("count", py.detach(|| self.count())?)?;
 
         Ok(dict.unbind())
     }

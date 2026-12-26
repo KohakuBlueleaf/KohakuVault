@@ -50,8 +50,9 @@ with `channel=build` builds artifacts only; `channel=nightly` can publish only a
 development version. Nightly GitHub release events are excluded from the stable
 publisher, avoiding accidental publication of the tracked stable base version.
 
-All releases retain existing SQLite durability defaults. CI tests installed
-wheels on Linux, Windows and macOS across Python 3.10–3.14; release smoke tests
-also exercise KV and column examples from installed native-host wheels. Android
-and Linux ARM cross-built wheels are build-validated, not runtime-tested by the
-native-host smoke step.
+All releases retain existing SQLite durability defaults. A release has one wheel per
+system for Python 3.10 and everything newer (`--features abi3`), so a new Python needs no
+release. CI tests installed wheels on Linux, Windows and macOS across Python 3.10–3.15;
+release smoke tests exercise KV and column examples with the native-host wheels on the
+oldest and the newest Python. Android and Linux ARM cross-built wheels are build-validated,
+not runtime-tested by the native-host smoke step.

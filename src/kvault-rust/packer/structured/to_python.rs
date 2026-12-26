@@ -24,11 +24,11 @@ pub(super) struct ToPython<'py> {
 }
 
 /// One whole value, for a format that does not take a [`ToPython`].
-pub(super) struct Loaded(pub(super) PyObject);
+pub(super) struct Loaded(pub(super) Py<PyAny>);
 
 impl<'de> Deserialize<'de> for Loaded {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let object = ToPython::new(py).deserialize(deserializer)?;
             Ok(Self(object.unbind()))
         })
@@ -154,7 +154,7 @@ impl<'de, 'py> Visitor<'de> for Tagged<'py> {
         let missing = || A::Error::custom("a tag without its value");
         let tag: u64 = parts.next_element()?.ok_or_else(missing)?;
         let value = parts.next_element_seed(self.0)?.ok_or_else(missing)?;
-        match (tag, value.downcast_into::<PyBytes>()) {
+        match (tag, value.cast_into::<PyBytes>()) {
             (BIG_POSITIVE | BIG_NEGATIVE, Ok(bytes)) => {
                 whole(&bytes, tag == BIG_NEGATIVE).map_err(A::Error::custom)
             }

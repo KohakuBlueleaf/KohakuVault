@@ -1,6 +1,5 @@
 //! PyO3 bindings for SkipList
 
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
@@ -28,7 +27,7 @@ impl PySkipList {
         let value_wrapper = PyValue::new(value);
         self.inner
             .insert(key_wrapper, value_wrapper)
-            .map(|arc_v| Python::with_gil(|py| arc_v.obj.clone_ref(py)))
+            .map(|arc_v| Python::attach(|py| arc_v.obj.clone_ref(py)))
     }
 
     /// Get value for a key (lock-free, thread-safe)
@@ -36,7 +35,7 @@ impl PySkipList {
         let key_wrapper = PyObjectKey::new(key);
         self.inner
             .get(&key_wrapper)
-            .map(|arc_v| Python::with_gil(|py| arc_v.obj.clone_ref(py)))
+            .map(|arc_v| Python::attach(|py| arc_v.obj.clone_ref(py)))
     }
 
     /// Remove a key-value pair (lock-free with epoch-based GC)
@@ -44,7 +43,7 @@ impl PySkipList {
         let key_wrapper = PyObjectKey::new(key);
         self.inner
             .remove(&key_wrapper)
-            .map(|arc_v| Python::with_gil(|py| arc_v.obj.clone_ref(py)))
+            .map(|arc_v| Python::attach(|py| arc_v.obj.clone_ref(py)))
     }
 
     /// Check if key exists
@@ -68,7 +67,7 @@ impl PySkipList {
         let key_wrapper = PyObjectKey::new(key);
         self.inner
             .get(&key_wrapper)
-            .map(|v| Python::with_gil(|py| v.obj.clone_ref(py)))
+            .map(|v| Python::attach(|py| v.obj.clone_ref(py)))
             .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("Key not found"))
     }
 
@@ -95,15 +94,7 @@ impl PySkipList {
         let items: Vec<(Py<PyAny>, Py<PyAny>)> = slf
             .inner
             .iter()
-            .map(|(k, arc_v)| unsafe {
-                ffi::Py_INCREF(k.obj.as_ptr());
-                ffi::Py_INCREF(arc_v.obj.as_ptr());
-                (
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, k.obj.as_ptr()).expect("INCREF failed"),
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, arc_v.obj.as_ptr())
-                        .expect("INCREF failed"),
-                )
-            })
+            .map(|(k, arc_v)| (k.obj.clone_ref(py), arc_v.obj.clone_ref(py)))
             .collect();
 
         Ok(PySkipListIterator { items, index: 0 })
@@ -114,10 +105,7 @@ impl PySkipList {
         let keys: Vec<Py<PyAny>> = self
             .inner
             .iter()
-            .map(|(k, _)| unsafe {
-                ffi::Py_INCREF(k.obj.as_ptr());
-                Py::<PyAny>::from_owned_ptr_or_opt(py, k.obj.as_ptr()).expect("INCREF failed")
-            })
+            .map(|(k, _)| k.obj.clone_ref(py))
             .collect();
         Ok(PyList::new(py, keys)?.into())
     }
@@ -127,10 +115,7 @@ impl PySkipList {
         let values: Vec<Py<PyAny>> = self
             .inner
             .iter()
-            .map(|(_, arc_v)| unsafe {
-                ffi::Py_INCREF(arc_v.obj.as_ptr());
-                Py::<PyAny>::from_owned_ptr_or_opt(py, arc_v.obj.as_ptr()).expect("INCREF failed")
-            })
+            .map(|(_, arc_v)| arc_v.obj.clone_ref(py))
             .collect();
         Ok(PyList::new(py, values)?.into())
     }
@@ -140,15 +125,7 @@ impl PySkipList {
         let items: Vec<(Py<PyAny>, Py<PyAny>)> = self
             .inner
             .iter()
-            .map(|(k, arc_v)| unsafe {
-                ffi::Py_INCREF(k.obj.as_ptr());
-                ffi::Py_INCREF(arc_v.obj.as_ptr());
-                (
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, k.obj.as_ptr()).expect("INCREF failed"),
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, arc_v.obj.as_ptr())
-                        .expect("INCREF failed"),
-                )
-            })
+            .map(|(k, arc_v)| (k.obj.clone_ref(py), arc_v.obj.clone_ref(py)))
             .collect();
         Ok(PyList::new(py, items)?.into())
     }
@@ -172,15 +149,7 @@ impl PySkipList {
         let results: Vec<(Py<PyAny>, Py<PyAny>)> = self
             .inner
             .range(start_wrapper, end_wrapper)
-            .map(|(k, arc_v)| unsafe {
-                ffi::Py_INCREF(k.obj.as_ptr());
-                ffi::Py_INCREF(arc_v.obj.as_ptr());
-                (
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, k.obj.as_ptr()).expect("INCREF failed"),
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, arc_v.obj.as_ptr())
-                        .expect("INCREF failed"),
-                )
-            })
+            .map(|(k, arc_v)| (k.obj.clone_ref(py), arc_v.obj.clone_ref(py)))
             .collect();
 
         Ok(PyList::new(py, results)?.into())
@@ -205,15 +174,8 @@ impl PySkipListIterator {
             let index = slf.index;
             slf.index += 1;
             let (k, v) = &slf.items[index];
-            unsafe {
-                let py = Python::assume_gil_acquired();
-                ffi::Py_INCREF(k.as_ptr());
-                ffi::Py_INCREF(v.as_ptr());
-                Some((
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, k.as_ptr()).expect("INCREF failed"),
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, v.as_ptr()).expect("INCREF failed"),
-                ))
-            }
+            let py = slf.py();
+            Some((k.clone_ref(py), v.clone_ref(py)))
         } else {
             None
         }

@@ -222,7 +222,7 @@ impl VectorKVault {
         dict.set_item("dimensions", self.dimensions)?;
         dict.set_item("metric", self.metric.to_str())?;
         dict.set_item("vector_type", self.vector_type.to_str())?;
-        dict.set_item("count", py.allow_threads(|| self.count())?)?;
+        dict.set_item("count", py.detach(|| self.count())?)?;
 
         Ok(dict.unbind())
     }

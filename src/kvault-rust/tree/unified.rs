@@ -38,7 +38,7 @@ impl UnifiedCSBTree {
     ///     order: Max keys per node (default: 63, recommended: 15-31 for most cases)
     ///
     /// Examples:
-    ///     tree = CSBTree()  # PyObject keys & values (flexible)
+    ///     tree = CSBTree()  # Py<PyAny> keys & values (flexible)
     ///     tree = CSBTree(key_type="i64", value_type="bytes")  # Fast integer keys
     ///     tree = CSBTree(key_type="text", value_type="pyobject")  # String keys, any values
     #[new]

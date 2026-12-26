@@ -26,7 +26,7 @@ impl TextVault {
     ) -> PyResult<i64> {
         self.ensure_writable()?;
         let row = (self.parse_text_input(texts)?, self.values.pack(py, value)?);
-        let ids = py.allow_threads(|| self.write(|writing| self.add_rows(writing, vec![row])))?;
+        let ids = py.detach(|| self.write(|writing| self.add_rows(writing, vec![row])))?;
         Ok(ids[0])
     }
 
@@ -47,7 +47,7 @@ impl TextVault {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(py.allow_threads(|| self.write(|writing| self.add_rows(writing, rows)))?)
+        Ok(py.detach(|| self.write(|writing| self.add_rows(writing, rows)))?)
     }
 
     fn add_rows(
@@ -100,7 +100,7 @@ impl TextVault {
             if texts.is_instance_of::<PyString>() {
                 return Ok(vec![self.text(texts)?]);
             }
-            if let Ok(dict) = texts.downcast::<PyDict>() {
+            if let Ok(dict) = texts.cast::<PyDict>() {
                 if let Some(value) = dict.get_item(&self.columns[0])? {
                     return Ok(vec![self.text(&value)?]);
                 }
@@ -112,7 +112,7 @@ impl TextVault {
         }
 
         // Multiple columns: must be a dict
-        let dict = texts.downcast::<PyDict>().map_err(|_| {
+        let dict = texts.cast::<PyDict>().map_err(|_| {
             PyValueError::new_err(format!(
                 "Expected dict with keys {:?} for multi-column TextVault",
                 &self.columns
@@ -131,7 +131,11 @@ impl TextVault {
     }
 
     /// The texts of a row: a string for a single column, else a dict
-    pub(crate) fn texts_to_python(&self, py: Python<'_>, texts: Vec<String>) -> PyResult<PyObject> {
+    pub(crate) fn texts_to_python(
+        &self,
+        py: Python<'_>,
+        texts: Vec<String>,
+    ) -> PyResult<Py<PyAny>> {
         let mut texts = texts.into_iter().map(|text| self.words.join(text));
         if self.columns.len() == 1 {
             let text = texts.next().unwrap_or_default();
@@ -145,8 +149,8 @@ impl TextVault {
     }
 
     /// Get document text and value by ID
-    pub fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(PyObject, PyObject)> {
-        let found = py.allow_threads(|| {
+    pub fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let found = py.detach(|| {
             self.read(|conn| {
                 let sql = format!(
                     "SELECT {}, b.value
@@ -178,14 +182,14 @@ impl TextVault {
     /// Get value by exact key match (single column only)
     ///
     /// Uses FTS5 exact phrase matching with quotes
-    pub fn get(&self, py: Python<'_>, key: &str) -> PyResult<PyObject> {
+    pub fn get(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
         if self.columns.len() != 1 {
             return Err(PyValueError::new_err(
                 "get() with string key only works for single-column TextVault. Use get_by_id() or search() instead.",
             ));
         }
 
-        let found: Option<Vec<u8>> = py.allow_threads(|| {
+        let found: Option<Vec<u8>> = py.detach(|| {
             self.read(|conn| {
                 let sql = format!(
                     "SELECT b.value
@@ -245,7 +249,7 @@ impl TextVault {
         let texts = texts.map(|t| self.parse_text_input(t)).transpose()?;
         let value = value.map(|v| self.values.pack(py, v)).transpose()?;
 
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             self.write(|conn| {
                 if let Some(texts) = texts {
                     let columns: Vec<String> = self

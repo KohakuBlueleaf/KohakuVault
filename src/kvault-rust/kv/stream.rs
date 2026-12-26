@@ -62,7 +62,7 @@ impl _KVault {
         CALLBACK_VAULTS.with(|active| active.borrow_mut().push(self as *const Self as usize));
         let _guard = CallbackGuard;
         let _pause = Pause::new();
-        Python::with_gil(callback)
+        Python::attach(callback)
     }
 
     fn stream_chunk(&self, requested: Option<usize>) -> PyResult<usize> {
@@ -122,7 +122,7 @@ impl _KVault {
             .getattr("name")?
             .extract()?;
         let reader = reader.clone().unbind();
-        py.allow_threads(move || {
+        py.detach(move || {
             self.ensure_open()?;
             let opening = self.opening()?;
             // The value is written in place as it comes, so it is stored as it is.
@@ -162,7 +162,7 @@ impl _KVault {
             let requested = chunk.min(size - written);
             let data = self.stream_callback(|py| {
                 let result = reader.bind(py).call_method1("read", (requested,))?;
-                let bytes = result.downcast::<PyBytes>().map_err(|_| {
+                let bytes = result.cast::<PyBytes>().map_err(|_| {
                     pyo3::exceptions::PyTypeError::new_err("reader.read() must return bytes")
                 })?;
                 if bytes.as_bytes().len() > requested {
@@ -202,7 +202,7 @@ impl _KVault {
         let key = to_key_bytes(py, key)?;
         let chunk = self.stream_chunk(chunk_size)?;
         let writer = writer.clone().unbind();
-        py.allow_threads(move || {
+        py.detach(move || {
             let opening = self.opening()?;
             match self.waiting_entry(&opening, &key) {
                 Some(Entry::Value(value)) => return self.write_stored(&writer, &value, chunk),

@@ -1,6 +1,5 @@
 //! PyO3 bindings for CSB+Tree with Python object support
 
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
@@ -24,20 +23,15 @@ impl PyValue {
 
 impl Clone for PyValue {
     fn clone(&self) -> Self {
-        // OPTIMIZATION: Use unsafe Py_INCREF instead of GIL acquisition
-        unsafe {
-            ffi::Py_INCREF(self.obj.as_ptr());
-            Self {
-                obj: Py::from_owned_ptr_or_opt(Python::assume_gil_acquired(), self.obj.as_ptr())
-                    .expect("Clone failed"),
-            }
-        }
+        // SAFETY: the maps clone only while Python code calls them, so the thread is attached.
+        let py = unsafe { Python::assume_attached() };
+        Self { obj: self.obj.clone_ref(py) }
     }
 }
 
 impl Default for PyValue {
     fn default() -> Self {
-        Python::with_gil(|py| Self { obj: py.None() })
+        Python::attach(|py| Self { obj: py.None() })
     }
 }
 
@@ -177,18 +171,10 @@ impl PyCSBTree {
     ///     (key, value) tuples in ascending key order
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<PyCSBTreeIterator> {
         let py = slf.py();
-        // OPTIMIZATION: Use unsafe INCREF to avoid clone_ref overhead
         let items: Vec<(Py<PyAny>, Py<PyAny>)> = slf
             .inner
             .iter()
-            .map(|(k, v)| unsafe {
-                ffi::Py_INCREF(k.obj.as_ptr());
-                ffi::Py_INCREF(v.obj.as_ptr());
-                (
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, k.obj.as_ptr()).expect("INCREF failed"),
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, v.obj.as_ptr()).expect("INCREF failed"),
-                )
-            })
+            .map(|(k, v)| (k.obj.clone_ref(py), v.obj.clone_ref(py)))
             .collect();
 
         Ok(PyCSBTreeIterator { items, index: 0 })
@@ -199,14 +185,10 @@ impl PyCSBTree {
     /// Returns:
     ///     List of keys in ascending order
     fn keys(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        // OPTIMIZATION: Use unsafe INCREF to avoid clone_ref overhead
         let keys: Vec<Py<PyAny>> = self
             .inner
             .iter()
-            .map(|(k, _)| unsafe {
-                ffi::Py_INCREF(k.obj.as_ptr());
-                Py::<PyAny>::from_owned_ptr_or_opt(py, k.obj.as_ptr()).expect("INCREF failed")
-            })
+            .map(|(k, _)| k.obj.clone_ref(py))
             .collect();
         Ok(PyList::new(py, keys)?.into())
     }
@@ -216,14 +198,10 @@ impl PyCSBTree {
     /// Returns:
     ///     List of values in ascending key order
     fn values(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        // OPTIMIZATION: Use unsafe INCREF to avoid clone_ref overhead
         let values: Vec<Py<PyAny>> = self
             .inner
             .iter()
-            .map(|(_, v)| unsafe {
-                ffi::Py_INCREF(v.obj.as_ptr());
-                Py::<PyAny>::from_owned_ptr_or_opt(py, v.obj.as_ptr()).expect("INCREF failed")
-            })
+            .map(|(_, v)| v.obj.clone_ref(py))
             .collect();
         Ok(PyList::new(py, values)?.into())
     }
@@ -233,18 +211,10 @@ impl PyCSBTree {
     /// Returns:
     ///     List of (key, value) tuples in ascending key order
     fn items(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        // OPTIMIZATION: Use unsafe INCREF to avoid clone_ref overhead
         let items: Vec<(Py<PyAny>, Py<PyAny>)> = self
             .inner
             .iter()
-            .map(|(k, v)| unsafe {
-                ffi::Py_INCREF(k.obj.as_ptr());
-                ffi::Py_INCREF(v.obj.as_ptr());
-                (
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, k.obj.as_ptr()).expect("INCREF failed"),
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, v.obj.as_ptr()).expect("INCREF failed"),
-                )
-            })
+            .map(|(k, v)| (k.obj.clone_ref(py), v.obj.clone_ref(py)))
             .collect();
         Ok(PyList::new(py, items)?.into())
     }
@@ -261,18 +231,10 @@ impl PyCSBTree {
         let start_wrapper = PyObjectKey::new(start);
         let end_wrapper = PyObjectKey::new(end);
 
-        // OPTIMIZATION: Use unsafe INCREF to avoid clone_ref overhead
         let results: Vec<(Py<PyAny>, Py<PyAny>)> = self
             .inner
             .range(start_wrapper..end_wrapper)
-            .map(|(k, v)| unsafe {
-                ffi::Py_INCREF(k.obj.as_ptr());
-                ffi::Py_INCREF(v.obj.as_ptr());
-                (
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, k.obj.as_ptr()).expect("INCREF failed"),
-                    Py::<PyAny>::from_owned_ptr_or_opt(py, v.obj.as_ptr()).expect("INCREF failed"),
-                )
-            })
+            .map(|(k, v)| (k.obj.clone_ref(py), v.obj.clone_ref(py)))
             .collect();
 
         Ok(PyList::new(py, results)?.into())
@@ -367,16 +329,8 @@ impl PyCSBTreeIterator {
             slf.index += 1;
             let (k, v) = &slf.items[index];
 
-            // OPTIMIZATION: Use unsafe INCREF
-            unsafe {
-                let py = Python::assume_gil_acquired();
-                ffi::Py_INCREF(k.as_ptr());
-                ffi::Py_INCREF(v.as_ptr());
-                Some((
-                    Py::from_owned_ptr_or_opt(py, k.as_ptr()).expect("INCREF failed"),
-                    Py::from_owned_ptr_or_opt(py, v.as_ptr()).expect("INCREF failed"),
-                ))
-            }
+            let py = slf.py();
+            Some((k.clone_ref(py), v.clone_ref(py)))
         } else {
             None
         }

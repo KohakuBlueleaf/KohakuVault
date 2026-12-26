@@ -27,7 +27,7 @@ impl VectorKVault {
         let vector_blob = self.prepare_vector_blob(vector)?;
         let value_bytes = self.values.pack(py, value)?;
 
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             self.write(|conn| {
                 let value_id: i64 = conn.query_row(
                     &format!("INSERT INTO {}_values (value) VALUES (?1) RETURNING id", self.table),
@@ -45,8 +45,8 @@ impl VectorKVault {
         })?)
     }
 
-    pub fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(Py<PyBytes>, PyObject)> {
-        let result: Option<(Vec<u8>, Vec<u8>)> = py.allow_threads(|| {
+    pub fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(Py<PyBytes>, Py<PyAny>)> {
+        let result: Option<(Vec<u8>, Vec<u8>)> = py.detach(|| {
             self.with_reader(|conn| {
                 let sql = format!(
                     "SELECT v.vector, b.value FROM {} v
@@ -95,7 +95,7 @@ impl VectorKVault {
             .transpose()?;
         let value_bytes = value.map(|value| self.values.pack(py, value)).transpose()?;
 
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             self.write(|conn| {
                 let value_id = self
                     .value_ref(conn, id)?

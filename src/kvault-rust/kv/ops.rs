@@ -13,9 +13,9 @@ use crate::common::opening::Steps;
 use crate::common::VaultError;
 
 pub(crate) fn to_key_bytes(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<Vec<u8>, VaultError> {
-    if let Ok(bytes) = obj.downcast::<PyBytes>() {
+    if let Ok(bytes) = obj.cast::<PyBytes>() {
         Ok(bytes.as_bytes().to_vec())
-    } else if let Ok(text) = obj.downcast::<PyString>() {
+    } else if let Ok(text) = obj.cast::<PyString>() {
         Ok(text
             .to_str()
             .map_err(|error| VaultError::Py(error.to_string()))?
@@ -54,11 +54,11 @@ impl _KVault {
         };
         if let Some(flush) = admitted {
             if flush {
-                py.allow_threads(|| self.flush_at_threshold(&opening))?;
+                py.detach(|| self.flush_at_threshold(&opening))?;
             }
             return Ok(());
         }
-        py.allow_threads(|| {
+        py.detach(|| {
             if self.let_wait(&opening, &key, Entry::Value(Arc::clone(&data)))? {
                 return Ok(());
             }
@@ -84,7 +84,7 @@ impl _KVault {
         }
     }
 
-    pub(crate) fn get_impl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    pub(crate) fn get_impl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
         let key = to_key_bytes(py, key)?;
         // A value that waits is there without a GIL round trip.
@@ -101,7 +101,7 @@ impl _KVault {
             }
         }
         let value = py
-            .allow_threads(|| self.current(&key))?
+            .detach(|| self.current(&key))?
             .ok_or_else(|| VaultError::NotFound("Key not found".into()))?;
         self.values.unpack(py, ValueKey::Bytes(&key), &value)
     }
@@ -109,7 +109,7 @@ impl _KVault {
     pub(crate) fn delete_impl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
         self.ensure_writable()?;
         let key = to_key_bytes(py, key)?;
-        Ok(py.allow_threads(|| -> Result<bool, VaultError> {
+        Ok(py.detach(|| -> Result<bool, VaultError> {
             self.ensure_open()?;
             let opening = self.opening()?;
             if self.deletions_wait() && !opening.in_batch() {
@@ -140,7 +140,7 @@ impl _KVault {
     pub(crate) fn exists_impl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
         self.ensure_open()?;
         let key = to_key_bytes(py, key)?;
-        Ok(py.allow_threads(|| -> Result<bool, VaultError> {
+        Ok(py.detach(|| -> Result<bool, VaultError> {
             if let Some(entry) = self.waiting_entry(&*self.opening()?, &key) {
                 return Ok(entry.value().is_some());
             }

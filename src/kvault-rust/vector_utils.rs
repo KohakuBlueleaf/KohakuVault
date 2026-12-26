@@ -67,7 +67,7 @@ pub fn blob_to_vec_f32(blob: &[u8]) -> Result<Vec<f32>, String> {
 /// Convert Python list/array to Vec<f32>
 pub fn py_to_vec_f32(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     // Try to extract as sequence
-    if let Ok(seq) = obj.downcast::<pyo3::types::PyList>() {
+    if let Ok(seq) = obj.cast::<pyo3::types::PyList>() {
         let mut result = Vec::with_capacity(seq.len());
         for item in seq.iter() {
             result.push(item.extract::<f32>()?);
@@ -76,7 +76,7 @@ pub fn py_to_vec_f32(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     }
 
     // Try as tuple
-    if let Ok(tuple) = obj.downcast::<pyo3::types::PyTuple>() {
+    if let Ok(tuple) = obj.cast::<pyo3::types::PyTuple>() {
         let mut result = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
             result.push(item.extract::<f32>()?);
@@ -85,7 +85,7 @@ pub fn py_to_vec_f32(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     }
 
     // Try as bytes (direct BLOB)
-    if let Ok(bytes) = obj.downcast::<PyBytes>() {
+    if let Ok(bytes) = obj.cast::<PyBytes>() {
         let blob = bytes.as_bytes();
         return blob_to_vec_f32(blob).map_err(pyo3::exceptions::PyValueError::new_err);
     }

@@ -119,9 +119,9 @@ impl TextVault {
         k: usize,
         column: Option<&str>,
         escape: bool,
-    ) -> PyResult<Vec<(i64, f64, PyObject)>> {
+    ) -> PyResult<Vec<(i64, f64, Py<PyAny>)>> {
         let expression = self.in_column(self.expression(query, escape), column)?;
-        let hits = py.allow_threads(|| self.ranked(expression, k, "", 0, |_| Ok(())))?;
+        let hits = py.detach(|| self.ranked(expression, k, "", 0, |_| Ok(())))?;
         hits.into_iter()
             .map(|(id, score, (), value)| {
                 Ok((id, score, self.values.unpack(py, ValueKey::Id(id), &value)?))
@@ -157,7 +157,7 @@ impl TextVault {
         k: usize,
         column: Option<&str>,
         escape: bool,
-    ) -> PyResult<Vec<(i64, f64, PyObject, PyObject)>> {
+    ) -> PyResult<Vec<(i64, f64, Py<PyAny>, Py<PyAny>)>> {
         let expression = self.in_column(self.expression(query, escape), column)?;
         let width = self.columns.len();
         let fields: String = self
@@ -165,7 +165,7 @@ impl TextVault {
             .iter()
             .map(|column| format!("{}.{column}, ", self.table))
             .collect();
-        let hits = py.allow_threads(|| {
+        let hits = py.detach(|| {
             self.ranked(expression, k, &fields, width, |row| {
                 (0..width)
                     .map(|i| row.get(2 + i))
@@ -206,7 +206,7 @@ impl TextVault {
         highlight_start: Option<&str>,
         highlight_end: Option<&str>,
         escape: bool,
-    ) -> PyResult<Vec<(i64, f64, String, PyObject)>> {
+    ) -> PyResult<Vec<(i64, f64, String, Py<PyAny>)>> {
         let expression = self.expression(query, escape);
         if expression.is_empty() {
             return Ok(Vec::new());
@@ -219,9 +219,8 @@ impl TextVault {
             MARKS[1],
             snippet_tokens.unwrap_or(10)
         );
-        let hits = py.allow_threads(|| {
-            self.ranked(expression, k, &field, 1, |row| row.get::<_, String>(2))
-        })?;
+        let hits =
+            py.detach(|| self.ranked(expression, k, &field, 1, |row| row.get::<_, String>(2)))?;
         let marks = [
             highlight_start.unwrap_or("**"),
             highlight_end.unwrap_or("**"),

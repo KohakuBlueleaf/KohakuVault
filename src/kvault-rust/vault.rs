@@ -41,7 +41,7 @@ pub(crate) fn begin_batch(
     who: String,
     flush: bool,
 ) -> PyResult<_Batch> {
-    let open = py.allow_threads(|| opening.begin_batch(patience, who, flush))?;
+    let open = py.detach(|| opening.begin_batch(patience, who, flush))?;
     Ok(_Batch { open: Mutex::new(Some(open)) })
 }
 
@@ -109,7 +109,7 @@ impl _Vault {
             },
             synchronous: synchronous_of(synchronous)?,
         };
-        let opening = py.allow_threads(|| Opening::join(path, wish))?;
+        let opening = py.detach(|| Opening::join(path, wish))?;
         Ok(Self { slot: Mutex::new(Some(opening)), patience })
     }
 
@@ -132,14 +132,14 @@ impl _Vault {
     /// Write what waits in all kv tables with one commit, and count it.
     fn flush(&self, py: Python<'_>) -> PyResult<usize> {
         let opening = self.opening()?;
-        Ok(py.allow_threads(|| opening.flush(self.patience, &opening.kvs(), false)?.all())?)
+        Ok(py.detach(|| opening.flush(self.patience, &opening.kvs(), false)?.all())?)
     }
 
     /// Let go of the file. With `discard` nothing more is written to it.
     #[pyo3(signature = (discard=false))]
     fn close(&self, py: Python<'_>, discard: bool) {
         let opening = self.slot.lock().take();
-        py.allow_threads(move || {
+        py.detach(move || {
             let Some(opening) = opening else { return };
             if discard {
                 opening.skip_checkpoint();
@@ -158,7 +158,7 @@ impl _Batch {
     /// Commit, or take everything back. A second call does nothing.
     fn end(&self, py: Python<'_>, commit: bool) -> PyResult<()> {
         let open = self.open.lock().take();
-        Ok(py.allow_threads(move || open.map_or(Ok(()), |open| open.end(commit)))?)
+        Ok(py.detach(move || open.map_or(Ok(()), |open| open.end(commit)))?)
     }
 }
 

@@ -89,7 +89,7 @@ impl _TextVault {
         let given = vault.map(|vault| vault.share()).transpose()?;
         let mut wish = Wish::plain(read_only);
         wish.synchronous = synchronous_of(synchronous)?;
-        let inner = py.allow_threads(|| {
+        let inner = py.detach(|| {
             let (opening, patience) = opening_for(path, given, wish)?;
             PyTextVaultCore::new(opening, patience, table, columns, words, compress)
         })?;
@@ -98,7 +98,7 @@ impl _TextVault {
 
     /// Let go of the file, which closes with its last table
     fn close(&self, py: Python<'_>) {
-        py.allow_threads(|| self.inner.close());
+        py.detach(|| self.inner.close());
     }
 
     /// How the text of this table is broken into words: "cjk" or "plain"
@@ -173,7 +173,7 @@ impl _TextVault {
         k: usize,
         column: Option<&str>,
         escape: bool,
-    ) -> PyResult<Vec<(i64, f64, PyObject)>> {
+    ) -> PyResult<Vec<(i64, f64, Py<PyAny>)>> {
         self.inner.search(py, query, k, column, escape)
     }
 
@@ -183,7 +183,7 @@ impl _TextVault {
     ///     int | None: Row ID, None without a match
     #[pyo3(signature = (query))]
     fn best_match(&self, py: Python<'_>, query: &str) -> PyResult<Option<i64>> {
-        Ok(py.allow_threads(|| self.inner.best_match(query))?)
+        Ok(py.detach(|| self.inner.best_match(query))?)
     }
 
     /// Search and return documents with their text content
@@ -198,7 +198,7 @@ impl _TextVault {
         k: usize,
         column: Option<&str>,
         escape: bool,
-    ) -> PyResult<Vec<(i64, f64, PyObject, PyObject)>> {
+    ) -> PyResult<Vec<(i64, f64, Py<PyAny>, Py<PyAny>)>> {
         self.inner.search_with_text(py, query, k, column, escape)
     }
 
@@ -227,7 +227,7 @@ impl _TextVault {
         highlight_start: Option<&str>,
         highlight_end: Option<&str>,
         escape: bool,
-    ) -> PyResult<Vec<(i64, f64, String, PyObject)>> {
+    ) -> PyResult<Vec<(i64, f64, String, Py<PyAny>)>> {
         self.inner.search_with_snippets(
             py,
             query,
@@ -252,7 +252,7 @@ impl _TextVault {
     ///     KeyError: If key not found
     ///     ValueError: If vault has multiple columns
     #[pyo3(signature = (key))]
-    fn get(&self, py: Python<'_>, key: &str) -> PyResult<PyObject> {
+    fn get(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
         self.inner.get(py, key)
     }
 
@@ -268,7 +268,7 @@ impl _TextVault {
     /// Raises:
     ///     RuntimeError: If ID doesn't exist
     #[pyo3(signature = (id))]
-    fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(PyObject, PyObject)> {
+    fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         self.inner.get_by_id(py, id)
     }
 
@@ -278,7 +278,7 @@ impl _TextVault {
     ///     id: Row ID to delete
     #[pyo3(signature = (id))]
     fn delete(&self, py: Python<'_>, id: i64) -> PyResult<()> {
-        py.allow_threads(|| self.inner.delete(id))
+        py.detach(|| self.inner.delete(id))
     }
 
     /// Update document text or value by ID
@@ -307,7 +307,7 @@ impl _TextVault {
     ///     bool: True if exists
     #[pyo3(signature = (id))]
     fn exists(&self, py: Python<'_>, id: i64) -> PyResult<bool> {
-        Ok(py.allow_threads(|| self.inner.exists(id))?)
+        Ok(py.detach(|| self.inner.exists(id))?)
     }
 
     /// Get total count of documents
@@ -315,7 +315,7 @@ impl _TextVault {
     /// Returns:
     ///     int: Number of documents
     fn count(&self, py: Python<'_>) -> PyResult<i64> {
-        Ok(py.allow_threads(|| self.inner.count())?)
+        Ok(py.detach(|| self.inner.count())?)
     }
 
     /// Count documents matching a query
@@ -327,7 +327,7 @@ impl _TextVault {
     ///     int: Number of matching documents
     #[pyo3(signature = (query))]
     fn count_matches(&self, py: Python<'_>, query: &str) -> PyResult<i64> {
-        Ok(py.allow_threads(|| self.inner.count_matches(query))?)
+        Ok(py.detach(|| self.inner.count_matches(query))?)
     }
 
     /// Get TextVault info
@@ -348,7 +348,7 @@ impl _TextVault {
 
     /// Clear all documents
     fn clear(&self, py: Python<'_>) -> PyResult<()> {
-        py.allow_threads(|| self.inner.clear())
+        py.detach(|| self.inner.clear())
     }
 
     /// Get document IDs with optional pagination
@@ -361,7 +361,7 @@ impl _TextVault {
     ///     list: Rowids in the vault
     #[pyo3(signature = (limit=None, offset=None))]
     fn keys(&self, py: Python<'_>, limit: Option<i64>, offset: Option<i64>) -> PyResult<Vec<i64>> {
-        Ok(py.allow_threads(|| self.inner.keys(limit, offset))?)
+        Ok(py.detach(|| self.inner.keys(limit, offset))?)
     }
 
     // ----------------------------

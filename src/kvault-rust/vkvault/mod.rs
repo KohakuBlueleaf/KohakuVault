@@ -65,7 +65,7 @@ impl _VectorKVault {
         wish.make_folders = true;
         wish.synchronous = synchronous_of(synchronous)?;
         wish.sizes = Sizes { mmap_size: 268_435_456, ..Sizes::PLAIN };
-        let inner = py.allow_threads(|| {
+        let inner = py.detach(|| {
             let shape = VectorKVault::shape(dimensions, metric, vector_type)?;
             let (opening, patience) = opening_for(path, given, wish)?;
             VectorKVault::new(opening, patience, table, shape, compress)
@@ -75,7 +75,7 @@ impl _VectorKVault {
 
     /// Let go of the file, which closes with its last table
     fn close(&self, py: Python<'_>) {
-        py.allow_threads(|| self.inner.close());
+        py.detach(|| self.inner.close());
     }
 
     /// How safe commits to the file are: "normal" or "full"
@@ -129,7 +129,7 @@ impl _VectorKVault {
         query_vector: &Bound<'_, PyAny>,
         k: usize,
         metric: Option<&str>,
-    ) -> PyResult<Vec<(i64, f32, PyObject)>> {
+    ) -> PyResult<Vec<(i64, f32, Py<PyAny>)>> {
         self.inner.search(py, query_vector, k, metric)
     }
 
@@ -150,7 +150,7 @@ impl _VectorKVault {
         py: Python<'_>,
         query_vector: &Bound<'_, PyAny>,
         metric: Option<&str>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         self.inner.get(py, query_vector, metric)
     }
 
@@ -162,7 +162,7 @@ impl _VectorKVault {
     /// Returns:
     ///     (vector, value) tuple (value is auto-decoded)
     #[pyo3(signature = (id))]
-    fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(Py<PyBytes>, PyObject)> {
+    fn get_by_id(&self, py: Python<'_>, id: i64) -> PyResult<(Py<PyBytes>, Py<PyAny>)> {
         self.inner.get_by_id(py, id)
     }
 
@@ -172,7 +172,7 @@ impl _VectorKVault {
     ///     id: Row ID to delete
     #[pyo3(signature = (id))]
     fn delete(&self, py: Python<'_>, id: i64) -> PyResult<()> {
-        py.allow_threads(|| self.inner.delete(id))
+        py.detach(|| self.inner.delete(id))
     }
 
     /// Update vector or value by ID
@@ -201,7 +201,7 @@ impl _VectorKVault {
     ///     bool: True if exists
     #[pyo3(signature = (id))]
     fn exists(&self, py: Python<'_>, id: i64) -> PyResult<bool> {
-        Ok(py.allow_threads(|| self.inner.exists(id))?)
+        Ok(py.detach(|| self.inner.exists(id))?)
     }
 
     /// Get total count of vectors
@@ -209,7 +209,7 @@ impl _VectorKVault {
     /// Returns:
     ///     int: Number of vectors
     fn count(&self, py: Python<'_>) -> PyResult<i64> {
-        Ok(py.allow_threads(|| self.inner.count())?)
+        Ok(py.detach(|| self.inner.count())?)
     }
 
     /// Get VectorKVault info

@@ -38,8 +38,8 @@ impl CSBTree {
     ///     order: Max keys per node (default: 63)
     ///
     /// Examples:
-    ///     tree = CSBTree()  # PyObject keys & values
-    ///     tree = CSBTree(key_type="i64")  # i64 keys, PyObject values
+    ///     tree = CSBTree()  # Py<PyAny> keys & values
+    ///     tree = CSBTree(key_type="i64")  # i64 keys, Py<PyAny> values
     ///     tree = CSBTree(key_type="i64", value_type="bytes")  # i64 keys, bytes values
     ///     tree = CSBTree(key_type="text", value_type="bytes", order=31)
     #[new]

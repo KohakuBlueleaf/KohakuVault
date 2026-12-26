@@ -18,15 +18,9 @@ impl PyObjectKey {
 
 impl Clone for PyObjectKey {
     fn clone(&self) -> Self {
-        // OPTIMIZATION: Use unsafe Py_INCREF instead of GIL acquisition
-        // This is safe because we're just incrementing the reference count
-        unsafe {
-            ffi::Py_INCREF(self.obj.as_ptr());
-            Self {
-                obj: Py::from_owned_ptr_or_opt(Python::assume_gil_acquired(), self.obj.as_ptr())
-                    .expect("Clone failed"),
-            }
-        }
+        // SAFETY: the maps clone only while Python code calls them, so the thread is attached.
+        let py = unsafe { Python::assume_attached() };
+        Self { obj: self.obj.clone_ref(py) }
     }
 }
 
@@ -48,7 +42,7 @@ impl Eq for PyObjectKey {}
 
 impl Default for PyObjectKey {
     fn default() -> Self {
-        Python::with_gil(|py| Self { obj: py.None() })
+        Python::attach(|py| Self { obj: py.None() })
     }
 }
 

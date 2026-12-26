@@ -365,7 +365,7 @@ impl _ColumnVault {
     ) -> PyResult<Self> {
         let given = vault.map(|vault| vault.share()).transpose()?;
         let synchronous = synchronous_of(synchronous)?;
-        let core = py.allow_threads(|| match given {
+        let core = py.detach(|| match given {
             Some((opening, patience)) => {
                 opening.sync_at_least(synchronous);
                 Core::of(opening, patience)
@@ -400,13 +400,13 @@ impl _ColumnVault {
     /// Call `action` if the open batch is taken back.
     fn when_undone(&self, py: Python<'_>, action: Py<PyAny>) -> PyResult<()> {
         let call = Box::new(move || {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 if let Err(error) = action.call0(py) {
                     error.write_unraisable(py, Some(action.bind(py)));
                 }
             });
         });
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             self.inner.core.write(|writing| {
                 writing.when_undone(call);
                 Ok(())
@@ -422,7 +422,7 @@ impl _ColumnVault {
         elem_size: usize,
         block_bytes: usize,
     ) -> PyResult<_ColumnId> {
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             let id = self.inner.create(name, dtype, elem_size, block_bytes)?;
             self.inner.core.column(id).map(_ColumnId)
         })?)
@@ -437,7 +437,7 @@ impl _ColumnVault {
         elem_size: usize,
         block_bytes: usize,
     ) -> PyResult<_ColumnId> {
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             let id = self
                 .inner
                 .core
@@ -448,7 +448,7 @@ impl _ColumnVault {
 
     /// The column of this name, its dtype and its block size.
     fn info(&self, py: Python<'_>, name: &str) -> PyResult<(_ColumnId, String, usize)> {
-        Ok(py.allow_threads(|| {
+        Ok(py.detach(|| {
             let (id, dtype, _, _, block_bytes) = self.inner.info(name)?;
             let id = self.inner.core.column(id)?;
             Ok::<_, ColError>((_ColumnId(id), dtype, block_bytes))
@@ -456,27 +456,27 @@ impl _ColumnVault {
     }
 
     fn length(&self, py: Python<'_>, id: &_ColumnId) -> PyResult<usize> {
-        Ok(py.allow_threads(|| self.inner.length(id.0.clone()))?)
+        Ok(py.detach(|| self.inner.length(id.0.clone()))?)
     }
 
     fn list_columns(&self, py: Python<'_>) -> PyResult<Vec<(String, String, usize)>> {
-        Ok(py.allow_threads(|| self.inner.list_columns())?)
+        Ok(py.detach(|| self.inner.list_columns())?)
     }
 
     fn delete_column(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
-        Ok(py.allow_threads(|| self.inner.delete_column(name))?)
+        Ok(py.detach(|| self.inner.delete_column(name))?)
     }
 
     fn clear(&self, py: Python<'_>, id: &_ColumnId) -> PyResult<()> {
-        Ok(py.allow_threads(|| self.inner.clear(id.0.clone()))?)
+        Ok(py.detach(|| self.inner.clear(id.0.clone()))?)
     }
 
     fn close(&self, py: Python<'_>) {
-        py.allow_threads(|| self.inner.close());
+        py.detach(|| self.inner.close());
     }
 
     fn checkpoint_wal(&self, py: Python<'_>) -> PyResult<(i64, i64, i64)> {
-        Ok(py.allow_threads(|| self.inner.checkpoint())?)
+        Ok(py.detach(|| self.inner.checkpoint())?)
     }
 
     fn append_fixed(
@@ -487,7 +487,7 @@ impl _ColumnVault {
     ) -> PyResult<()> {
         // Python bytes are immutable and stay alive while the GIL is released.
         let input = data.as_bytes();
-        Ok(py.allow_threads(|| self.inner.append_fixed(id.0.clone(), input))?)
+        Ok(py.detach(|| self.inner.append_fixed(id.0.clone(), input))?)
     }
 
     #[pyo3(signature = (id, start=0, count=None))]
@@ -498,7 +498,7 @@ impl _ColumnVault {
         start: usize,
         count: Option<usize>,
     ) -> PyResult<Py<PyBytes>> {
-        let output = py.allow_threads(|| self.inner.read_fixed(id.0.clone(), start, count))?;
+        let output = py.detach(|| self.inner.read_fixed(id.0.clone(), start, count))?;
         Ok(PyBytes::new(py, &output).unbind())
     }
 
@@ -508,7 +508,7 @@ impl _ColumnVault {
         id: &_ColumnId,
         indices: Vec<i64>,
     ) -> PyResult<Py<PyBytes>> {
-        let output = py.allow_threads(|| self.inner.take_fixed(id.0.clone(), &indices))?;
+        let output = py.detach(|| self.inner.take_fixed(id.0.clone(), &indices))?;
         Ok(PyBytes::new(py, &output).unbind())
     }
 
@@ -520,7 +520,7 @@ impl _ColumnVault {
         data: &Bound<'_, PyBytes>,
     ) -> PyResult<()> {
         let input = data.as_bytes();
-        Ok(py.allow_threads(|| self.inner.overwrite_fixed(id.0.clone(), start, input))?)
+        Ok(py.detach(|| self.inner.overwrite_fixed(id.0.clone(), start, input))?)
     }
 
     fn append_variable(
@@ -532,7 +532,7 @@ impl _ColumnVault {
     ) -> PyResult<()> {
         let input = data.as_bytes();
         let encoded = offsets.as_bytes();
-        Ok(py.allow_threads(|| self.inner.append_variable(id.0.clone(), input, encoded))?)
+        Ok(py.detach(|| self.inner.append_variable(id.0.clone(), input, encoded))?)
     }
 
     #[pyo3(signature = (id, start=0, count=None))]
@@ -544,7 +544,7 @@ impl _ColumnVault {
         count: Option<usize>,
     ) -> PyResult<VariableBuffers> {
         let (payload, offsets) =
-            py.allow_threads(|| self.inner.read_variable(id.0.clone(), start, count))?;
+            py.detach(|| self.inner.read_variable(id.0.clone(), start, count))?;
         Ok((PyBytes::new(py, &payload).unbind(), PyBytes::new(py, &offsets).unbind()))
     }
 
@@ -555,7 +555,7 @@ impl _ColumnVault {
         data: &Bound<'_, PyBytes>,
     ) -> PyResult<()> {
         let input = data.as_bytes();
-        Ok(py.allow_threads(|| self.inner.replace_fixed(id.0.clone(), input))?)
+        Ok(py.detach(|| self.inner.replace_fixed(id.0.clone(), input))?)
     }
 
     fn replace_variable(
@@ -567,11 +567,11 @@ impl _ColumnVault {
     ) -> PyResult<()> {
         let input = data.as_bytes();
         let encoded = offsets.as_bytes();
-        Ok(py.allow_threads(|| self.inner.replace_variable(id.0.clone(), input, encoded))?)
+        Ok(py.detach(|| self.inner.replace_variable(id.0.clone(), input, encoded))?)
     }
 
     fn storage_info(&self, py: Python<'_>, id: &_ColumnId) -> PyResult<(usize, usize, usize)> {
-        Ok(py.allow_threads(|| self.inner.storage_info(id.0.clone()))?)
+        Ok(py.detach(|| self.inner.storage_info(id.0.clone()))?)
     }
 }
 

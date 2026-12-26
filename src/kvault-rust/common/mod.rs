@@ -118,7 +118,7 @@ impl From<VaultError> for PyErr {
             VaultError::BatchFailed(_) => ("BatchFailed", None),
             _ => return pyo3::exceptions::PyRuntimeError::new_err(message),
         };
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let class = py
                 .import("kohakuvault.errors")
                 .and_then(|errors| errors.getattr(name));

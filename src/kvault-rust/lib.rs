@@ -47,7 +47,7 @@ mod py {
     fn _tell_tasks_apart(task_now: Py<PyAny>) {
         let _ = TASK_NOW.set(task_now);
         tell_tasks_apart(|| {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 TASK_NOW
                     .get()
                     .and_then(|task_now| task_now.call0(py).ok()?.extract(py).ok())

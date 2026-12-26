@@ -335,7 +335,7 @@ impl DataPacker {
     }
 
     /// Unpack single value from bytes at offset
-    pub fn unpack(&self, py: Python, data: &[u8], offset: usize) -> PyResult<PyObject> {
+    pub fn unpack(&self, py: Python, data: &[u8], offset: usize) -> PyResult<Py<PyAny>> {
         self.unpack_impl(py, data, offset)
     }
 
@@ -489,7 +489,7 @@ impl DataPacker {
         py: Python,
         data: &[u8],
         offset: usize,
-    ) -> Result<PyObject, PyErr> {
+    ) -> Result<Py<PyAny>, PyErr> {
         match &self.dtype {
             PackerDType::I64 => {
                 if offset + 8 > data.len() {

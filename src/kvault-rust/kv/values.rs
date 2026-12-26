@@ -101,9 +101,9 @@ impl Values {
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<u8>> {
-        let raw = if let Ok(bytes) = value.downcast::<PyBytes>() {
+        let raw = if let Ok(bytes) = value.cast::<PyBytes>() {
             bytes.as_bytes().to_vec()
-        } else if let Ok(bytes) = value.downcast::<PyByteArray>() {
+        } else if let Ok(bytes) = value.cast::<PyByteArray>() {
             bytes.to_vec()
         } else if value.is_instance_of::<PyMemoryView>() {
             value.call_method0("tobytes")?.extract()?
@@ -117,7 +117,7 @@ impl Values {
 
     fn shrink(&self, py: Python<'_>, stored: Vec<u8>) -> Vec<u8> {
         if self.compresses() {
-            py.allow_threads(|| compress(stored))
+            py.detach(|| compress(stored))
         } else {
             stored
         }
@@ -129,7 +129,7 @@ impl Values {
         py: Python<'_>,
         key: ValueKey<'_>,
         stored: &[u8],
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let stored = expand(stored).map_err(PyValueError::new_err)?;
         if let Some(packer) = self.packer() {
             if let Some(header) = Header::decode(&stored).map_err(PyValueError::new_err)? {

@@ -8,6 +8,12 @@
 
 WAL and `synchronous=NORMAL` remain unchanged. Buffered acceptance, committed visibility and power-loss durability are different guarantees. Do not copy a live main database file without its committed WAL state; use a consistent backup.
 
+## New in 1.4.2
+
+- **Python 3.15**, and one wheel for each system instead of one for each Python: it runs on 3.10 and everything newer (`cp310-abi3`). Free-threaded builds of Python are not covered, as before. The Android wheel stays one for Python 3.13.
+- Nothing changes in files, in the interface or in speed: packing a small dict takes about 0.2 µs more.
+- To build it yourself, `maturin build --release --features abi3`; without the feature the wheel is for the one Python that builds it.
+
 ## New in 1.4.1
 
 - **MessagePack and CBOR hold bytes and keys that are not text**, in `DataPacker`, `msgpack` and `cbor` columns, `MsgPack()` and `Cbor()`; CBOR also whole numbers of any size. NaN and the infinities go on becoming `None`; `MsgPack()`, `Cbor()` and the new `DataPacker(..., keep_nan=True)` keep them. Python objects are converted directly, not by way of JSON values, which is up to six times as fast. All other bytes are those of 1.4.0. See [What MessagePack and CBOR hold](datapacker.md#what-messagepack-and-cbor-hold).

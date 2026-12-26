@@ -56,7 +56,7 @@ pub fn pack_messagepack_validated(
 }
 
 /// Unpack MessagePack data to Python object.
-pub fn unpack_messagepack(py: Python, data: &[u8]) -> PyResult<PyObject> {
+pub fn unpack_messagepack(py: Python, data: &[u8]) -> PyResult<Py<PyAny>> {
     let mut reader = rmp_serde::Deserializer::from_read_ref(data);
     ToPython::new(py)
         .deserialize(&mut reader)
@@ -76,7 +76,7 @@ pub fn pack_cbor(value: &Bound<PyAny>, _schema: Option<&str>, keep_nan: bool) ->
 }
 
 /// Unpack CBOR data to Python object.
-pub fn unpack_cbor(_py: Python, data: &[u8]) -> PyResult<PyObject> {
+pub fn unpack_cbor(_py: Python, data: &[u8]) -> PyResult<Py<PyAny>> {
     ciborium::de::from_reader(data)
         .map(|Loaded(object)| object)
         .map_err(|error| refused("CBOR decoding")(&error))

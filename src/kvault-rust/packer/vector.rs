@@ -146,7 +146,7 @@ pub fn unpack_vector(
     offset: usize,
     fixed_shape: Option<&[usize]>,
     _expected_element_type: ElementType,
-) -> Result<PyObject, PyErr> {
+) -> Result<Py<PyAny>, PyErr> {
     if data.len() <= offset {
         return Err(pyo3::exceptions::PyValueError::new_err("Not enough data"));
     }
@@ -235,7 +235,7 @@ fn extract_array_data(
 
     // Get shape
     let shape_obj = array.getattr("shape")?;
-    let shape_tuple = shape_obj.downcast::<pyo3::types::PyTuple>()?;
+    let shape_tuple = shape_obj.cast::<pyo3::types::PyTuple>()?;
     let shape: Vec<usize> = shape_tuple
         .iter()
         .map(|x| x.extract::<usize>().unwrap())

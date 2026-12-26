@@ -15,7 +15,7 @@ impl VectorKVault {
         query_vector: &Bound<'_, PyAny>,
         k: usize,
         metric: Option<&str>,
-    ) -> PyResult<Vec<(i64, f32, PyObject)>> {
+    ) -> PyResult<Vec<(i64, f32, Py<PyAny>)>> {
         let query_blob = self.prepare_vector_blob(query_vector)?;
         let metric = metric
             .map(SimilarityMetric::from_str)
@@ -32,7 +32,7 @@ impl VectorKVault {
         }
         let limit = i64::try_from(k).map_err(|_| PyValueError::new_err("k is too large"))?;
 
-        let rows: Vec<(i64, f32, Vec<u8>)> = py.allow_threads(|| {
+        let rows: Vec<(i64, f32, Vec<u8>)> = py.detach(|| {
             self.with_reader(|conn| {
                 let sql = format!(
                     "SELECT v.rowid, v.distance, b.value FROM {} v
@@ -61,7 +61,7 @@ impl VectorKVault {
         py: Python<'_>,
         query_vector: &Bound<'_, PyAny>,
         metric: Option<&str>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         self.search(py, query_vector, 1, metric)?
             .into_iter()
             .next()

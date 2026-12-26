@@ -17,10 +17,10 @@ use crate::common::VaultError;
 /// Copy references using the builtin container APIs, never arbitrary iteration.
 /// Keeping owned references also insulates serialization from list mutations in
 /// a user's pickle callback.
-fn explicit_batch(value: &Bound<'_, PyAny>, description: &str) -> PyResult<Vec<PyObject>> {
-    if let Ok(list) = value.downcast::<PyList>() {
+fn explicit_batch(value: &Bound<'_, PyAny>, description: &str) -> PyResult<Vec<Py<PyAny>>> {
+    if let Ok(list) = value.cast::<PyList>() {
         Ok(list.iter().map(Bound::unbind).collect())
-    } else if let Ok(tuple) = value.downcast::<PyTuple>() {
+    } else if let Ok(tuple) = value.cast::<PyTuple>() {
         Ok(tuple.iter().map(Bound::unbind).collect())
     } else {
         Err(PyTypeError::new_err(format!("{description} must be a list or tuple")))
@@ -54,7 +54,7 @@ impl _KVault {
             encoded.push((key, data));
         }
 
-        Ok(py.allow_threads(|| -> Result<(), VaultError> {
+        Ok(py.detach(|| -> Result<(), VaultError> {
             self.ensure_open()?;
             let opening = self.opening()?;
             if !opening.in_batch() && self.waiting.is_locked() && self.waiting.is_enabled() {
@@ -82,8 +82,8 @@ impl _KVault {
         &self,
         py: Python<'_>,
         keys: &Bound<'_, PyAny>,
-        default: Option<PyObject>,
-    ) -> PyResult<Vec<PyObject>> {
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
         self.ensure_open()?;
         let keys = explicit_batch(keys, "keys")?;
         let keys = keys
@@ -91,7 +91,7 @@ impl _KVault {
             .map(|key| to_key_bytes(py, key.bind(py)))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let values = py.allow_threads(|| -> Result<Vec<Option<Arc<Vec<u8>>>>, VaultError> {
+        let values = py.detach(|| -> Result<Vec<Option<Arc<Vec<u8>>>>, VaultError> {
             self.ensure_open()?;
             // Clone only matching Arc handles, not the whole cache or payloads.
             let opening = self.opening()?;

@@ -97,7 +97,7 @@ pub fn unpack_string(
     offset: usize,
     encoding: StringEncoding,
     fixed_size: Option<usize>,
-) -> Result<PyObject, PyErr> {
+) -> Result<Py<PyAny>, PyErr> {
     let size = fixed_size.unwrap_or(data.len() - offset);
     if offset + size > data.len() {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>("Not enough data"));
@@ -161,7 +161,7 @@ pub fn unpack_bytes(
     data: &[u8],
     offset: usize,
     fixed_size: Option<usize>,
-) -> Result<PyObject, PyErr> {
+) -> Result<Py<PyAny>, PyErr> {
     let size = fixed_size.unwrap_or(data.len() - offset);
     if offset + size > data.len() {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>("Not enough data"));

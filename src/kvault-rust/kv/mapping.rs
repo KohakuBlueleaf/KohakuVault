@@ -36,7 +36,7 @@ impl _KVault {
 
     pub(crate) fn clear_impl(&self, py: Python<'_>) -> PyResult<()> {
         self.ensure_writable()?;
-        Ok(py.allow_threads(|| -> Result<(), VaultError> {
+        Ok(py.detach(|| -> Result<(), VaultError> {
             self.ensure_open()?;
             self.opening()?.write(self.patience, Steps::One, |writing| {
                 writing.execute(&format!("DELETE FROM {}", self.table), [])?;
@@ -46,11 +46,11 @@ impl _KVault {
         })?)
     }
 
-    pub(crate) fn pop_impl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    pub(crate) fn pop_impl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.ensure_writable()?;
         let key = to_key_bytes(py, key)?;
         let packer = self.values.packer();
-        let (value, refused) = py.allow_threads(|| -> Result<_, VaultError> {
+        let (value, refused) = py.detach(|| -> Result<_, VaultError> {
             self.ensure_open()?;
             let opening = self.opening()?;
             opening.write(self.patience, Steps::Several, |writing| {
@@ -79,17 +79,17 @@ impl _KVault {
         &self,
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
-        default: PyObject,
-    ) -> PyResult<PyObject> {
+        default: Py<PyAny>,
+    ) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
         let key = to_key_bytes(py, key)?;
         // Avoid converting an unused default (which may not be serializable).
-        if let Some(value) = py.allow_threads(|| self.current(&key))? {
+        if let Some(value) = py.detach(|| self.current(&key))? {
             return self.values.unpack(py, ValueKey::Bytes(&key), &value);
         }
         self.ensure_writable()?;
         let encoded = Arc::new(self.values.pack_bytes_like(py, default.bind(py))?);
-        let value = py.allow_threads(|| -> Result<SharedValue, VaultError> {
+        let value = py.detach(|| -> Result<SharedValue, VaultError> {
             self.ensure_open()?;
             let opening = self.opening()?;
             opening.write(self.patience, Steps::Several, |writing| {

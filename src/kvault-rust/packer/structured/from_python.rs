@@ -144,7 +144,7 @@ fn sorted_names<'a, 'py>(
 ) -> PyResult<Option<Vec<(Cow<'a, str>, &'a Bound<'py, PyAny>)>>> {
     let mut names = Vec::with_capacity(entries.len());
     for (key, value) in entries {
-        let Ok(key) = key.downcast::<PyString>() else {
+        let Ok(key) = key.cast::<PyString>() else {
             return Ok(None);
         };
         names.push((key.to_cow()?, value));
@@ -171,7 +171,7 @@ fn big<'py>(number: &Bound<'py, PyInt>) -> PyResult<(u64, Bound<'py, PyBytes>)> 
     };
     let bits: usize = size.call_method0("bit_length")?.extract()?;
     let bytes = size.call_method1("to_bytes", (bits.div_ceil(8).max(17), "big"))?;
-    Ok((tag, bytes.downcast_into::<PyBytes>()?))
+    Ok((tag, bytes.cast_into::<PyBytes>()?))
 }
 
 impl Serialize for FromPython<'_, '_> {
@@ -180,30 +180,30 @@ impl Serialize for FromPython<'_, '_> {
         if object.is_none() {
             return serializer.serialize_unit();
         }
-        if let Ok(value) = object.downcast::<PyBool>() {
+        if let Ok(value) = object.cast::<PyBool>() {
             return serializer.serialize_bool(value.is_true());
         }
-        if let Ok(value) = object.downcast::<PyInt>() {
+        if let Ok(value) = object.cast::<PyInt>() {
             return self.number(value, serializer);
         }
-        if let Ok(value) = object.downcast::<PyString>() {
+        if let Ok(value) = object.cast::<PyString>() {
             return serializer.serialize_str(&value.to_cow().map_err(S::Error::custom)?);
         }
-        if let Ok(value) = object.downcast::<PyFloat>() {
+        if let Ok(value) = object.cast::<PyFloat>() {
             let value = value.value();
             return match value.is_finite() || self.keep_nan {
                 true => serializer.serialize_f64(value),
                 false => serializer.serialize_unit(),
             };
         }
-        if let Ok(list) = object.downcast_exact::<PyList>() {
+        if let Ok(list) = object.cast_exact::<PyList>() {
             let count = list.len();
             return self.items(serializer, count, (0..count).map(|place| list.get_item(place)));
         }
-        if let Ok(tuple) = object.downcast_exact::<PyTuple>() {
+        if let Ok(tuple) = object.cast_exact::<PyTuple>() {
             return self.items(serializer, tuple.len(), tuple.iter().map(Ok));
         }
-        if let Ok(dict) = object.downcast_exact::<PyDict>() {
+        if let Ok(dict) = object.cast_exact::<PyDict>() {
             return self.entries(serializer, &dict.iter().collect::<Vec<_>>());
         }
 
@@ -212,7 +212,7 @@ impl Serialize for FromPython<'_, '_> {
             if self.forms == Forms::EveryRelease {
                 return Err(S::Error::custom("bytes"));
             }
-            return match object.downcast::<PyBytes>() {
+            return match object.cast::<PyBytes>() {
                 Ok(bytes) => serializer.serialize_bytes(bytes.as_bytes()),
                 Err(_) => {
                     let bytes: Vec<u8> = object.extract().map_err(S::Error::custom)?;
@@ -228,12 +228,12 @@ impl Serialize for FromPython<'_, '_> {
             return self.items(serializer, items.len(), items.into_iter().map(Ok));
         }
         // A dict is a mapping, whatever else its class says that it is.
-        let sequence = object.downcast::<PySequence>().ok();
+        let sequence = object.cast::<PySequence>().ok();
         if let Some(sequence) = sequence.filter(|_| !object.is_instance_of::<PyDict>()) {
             let count = sequence.len().map_err(S::Error::custom)?;
             return self.items(serializer, count, (0..count).map(|place| sequence.get_item(place)));
         }
-        if let Ok(mapping) = object.downcast::<PyMapping>() {
+        if let Ok(mapping) = object.cast::<PyMapping>() {
             return self.entries(serializer, &pairs(mapping).map_err(S::Error::custom)?);
         }
         let class = object.get_type().qualname();
