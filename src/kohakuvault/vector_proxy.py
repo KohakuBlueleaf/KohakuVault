@@ -10,13 +10,12 @@ Uses numpy arrays as the standard interface for vectors.
 import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import numpy as np
-
 from ._kvault import _VectorKVault
+from .arrays import is_array, np
 from .forked import Handle
 import kohakuvault.errors as E
 
-VectorInput = Union[np.ndarray, List[float], bytes]
+VectorInput = Union["np.ndarray", List[float], bytes]
 
 
 class VectorKVault:
@@ -146,7 +145,7 @@ class VectorKVault:
             if len(vector) != self.dimensions * 4:
                 raise ValueError(f"Expected {self.dimensions * 4} vector bytes, got {len(vector)}")
             return vector
-        if not isinstance(vector, (np.ndarray, list, tuple)):
+        if not isinstance(vector, (list, tuple)) and not is_array(vector):
             raise TypeError(
                 f"Vector must be numpy array, list, tuple, or bytes, got {type(vector)}"
             )
@@ -220,7 +219,7 @@ class VectorKVault:
         except Exception as ex:
             raise E.map_exception(ex)
 
-    def get_by_id(self, id: int) -> Tuple[np.ndarray, Any]:
+    def get_by_id(self, id: int) -> "Tuple[np.ndarray, Any]":
         """Get vector and value by ID.
 
         Args:

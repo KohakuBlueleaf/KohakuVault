@@ -11,10 +11,9 @@ import weakref
 from collections.abc import Iterator, MutableSequence
 from contextlib import contextmanager
 
-import numpy as np
-
 from . import errors as E
 from ._kvault import _ColumnVault
+from .arrays import np
 from .batch import Batch
 from .column_codec import ColumnCodec
 from .forked import Handle, check_generation, generation, remember
@@ -23,6 +22,13 @@ from .forked import Handle, check_generation, generation, remember
 def parse_dtype(dtype: str) -> tuple[str, int, bool]:
     codec = ColumnCodec(dtype)
     return dtype, codec.elem_size, codec.elem_size == 0
+
+
+def _shifted(ends: bytes, base: int) -> bytes:
+    """Row ends, each a u64, moved by ``base``."""
+    # One sum of two long integers: no end comes near 2**64, so none carries into the next.
+    moves = int.from_bytes(struct.pack("<Q", base) * (len(ends) // 8), "little")
+    return (int.from_bytes(ends, "little") + moves).to_bytes(len(ends), "little")
 
 
 class _ColumnState(Handle):
@@ -147,7 +153,7 @@ class Column(MutableSequence):
             raise TypeError("Use read_buffers() for variable-width columns")
         return self._vault.native.read_fixed(self._col_id, start, count)
 
-    def read_buffers(self, start: int = 0, count: int | None = None) -> tuple[bytes, np.ndarray]:
+    def read_buffers(self, start: int = 0, count: int | None = None) -> "tuple[bytes, np.ndarray]":
         """Read variable-width payload and u64 offsets in one snapshot."""
         self._read_ready()
         if self._elem_size:
@@ -157,7 +163,7 @@ class Column(MutableSequence):
 
     def read_array(
         self, start: int = 0, count: int | None = None, *, copy: bool = False
-    ) -> np.ndarray:
+    ) -> "np.ndarray":
         """Return a read-only numeric batch, or a writable copy when requested."""
         return self._codec.array(self.read_buffer(start, count), copy=copy)
 
@@ -186,7 +192,7 @@ class Column(MutableSequence):
             # Variable-width gathers remain a convenience path.
             return [self[index] for index in indices]
         data = self._vault.native.take_fixed(self._col_id, indices)
-        if as_array and self._codec.numpy_dtype is not None:
+        if as_array and self._codec.numeric:
             return self._codec.array(data)
         return self._codec.unpack_fixed(data)
 
@@ -213,7 +219,7 @@ class Column(MutableSequence):
         begun = generation()
         for offset in range(start, stop, batch_size):
             count = min(batch_size, stop - offset)
-            if as_array and self._codec.numpy_dtype is not None:
+            if as_array and self._codec.numeric:
                 yield self.read_array(offset, count)
             else:
                 yield self.read(offset, count)
@@ -256,8 +262,7 @@ class Column(MutableSequence):
             if count == 1:
                 self._offsets.extend(struct.pack("<Q", len(self._buffer)))
             else:
-                shifted = np.frombuffer(offsets, dtype="<u8")[1:] + base
-                self._offsets.extend(shifted.astype("<u8", copy=False).tobytes())
+                self._offsets.extend(_shifted(offsets[8:], base))
         self._pending_rows += count
         return self._buffer_bytes() >= self._flush_threshold
 
@@ -323,9 +328,9 @@ class Column(MutableSequence):
         payload, offsets, count = self._codec.pack_batch(values)
         self._queue(payload, offsets, count)
 
-    def append_array(self, values: np.ndarray) -> None:
+    def append_array(self, values: "np.ndarray") -> None:
         """Append an (N, *shape) numeric batch without per-element serialization."""
-        if self._codec.numpy_dtype is None:
+        if not self._codec.numeric:
             raise TypeError("append_array requires a numeric or fixed-shape vector column")
         self.extend(values)
 

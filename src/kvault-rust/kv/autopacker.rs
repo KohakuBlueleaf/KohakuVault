@@ -72,6 +72,19 @@ fn is_small_vector(data: &[u8]) -> bool {
     bytes == Some(values.len() as u64)
 }
 
+/// Whether a pickle written here names a module of numpy.
+fn names_numpy(pickled: &[u8]) -> bool {
+    // A text of up to 255 bytes: this mark, its length, the text.
+    const SHORT_TEXT: u8 = 0x8c;
+    const NAME: &[u8] = b"numpy";
+    memchr::memmem::find_iter(pickled, NAME).any(|at| {
+        at > 1
+            && pickled[at - 2] == SHORT_TEXT
+            && (usize::from(pickled[at - 1]) == NAME.len()
+                || pickled.get(at + NAME.len()) == Some(&b'.'))
+    })
+}
+
 /// Auto-packer that detects type and serializes accordingly
 #[derive(Clone, Copy)]
 pub struct AutoPacker {
@@ -322,8 +335,11 @@ impl AutoPacker {
                     || data.len() >= SMALLEST_VECTOR && ElementType::from_u8(data[0]).is_some()
                 {
                     let elem_type = ElementType::from_u8(data[0]).unwrap();
-                    if let Ok(obj) = crate::packer::unpack_vector(py, data, 0, None, elem_type) {
-                        return Ok(obj);
+                    match crate::packer::unpack_vector(py, data, 0, None, elem_type) {
+                        // Bytes that are no vector; anything else says that numpy failed.
+                        Err(error)
+                            if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) => {}
+                        vector => return vector,
                     }
                 }
 
@@ -353,6 +369,11 @@ impl AutoPacker {
             EncodingType::Pickle => {
                 if !self.use_pickle_fallback {
                     return Err(pickle_refused(py, key));
+                }
+                if names_numpy(data) {
+                    // As a whole first: a thread that begins with a part of numpy, as pickles
+                    // do, and one that loads the whole wait for each other.
+                    py.import("numpy")?;
                 }
                 let pickle = py.import("pickle")?;
                 let unpickled = pickle.call_method1("loads", (PyBytes::new(py, data),))?;

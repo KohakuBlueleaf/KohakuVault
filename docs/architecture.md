@@ -8,6 +8,7 @@ KohakuVault combines Python APIs, a Rust/PyO3 extension, and SQLite persistence.
 |---|---|---|
 | Public APIs | `src/kohakuvault/*_proxy.py`, `proxy.py` | Mapping/column/search interfaces, validation, batching, lifecycle |
 | Column codecs | `column_codec.py` | Contiguous numeric/tensor buffers and generic record conversion |
+| numpy | `arrays.py` | numpy for the Python files, loaded by the first call that takes or gives an array. Importing, opening, values that are no arrays and columns of numbers from and to lists do without it |
 | Native storage | `src/kvault-rust/kv/`, `col/`, `vkvault/`, `textvault/` | Transactions, BLOB I/O, SQL queries, native serialization |
 | One file, one opening | `common/opening/`, `vault.rs`, `batch.py`, `vault.py`, `forked.py` | Who shares a connection, whose turn it is, batches, waiting rows, forks |
 | Shared infrastructure | `common/`, `common/read_pool.rs` | Connection setup and read snapshots |
