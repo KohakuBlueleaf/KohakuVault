@@ -8,6 +8,10 @@
 
 WAL and `synchronous=NORMAL` remain unchanged. Buffered acceptance, committed visibility and power-loss durability are different guarantees. Do not copy a live main database file without its committed WAL state; use a consistent backup.
 
+## New in 1.4.4
+
+- **On Windows a program no longer stands still** when it reads or writes its first array while one of its threads waits for input from a pipe. That happened in 1.4.3. When stdin is a pipe, numpy is loaded with `import kohakuvault` there, as in 1.4.2.
+
 ## New in 1.4.3
 
 - **`import kohakuvault` is faster**: numpy is loaded by the first call that needs it. Opening a file, values that are no arrays, and columns of numbers from and to lists do without it. On the computer it was measured on, the import takes 65 ms instead of 157.

@@ -150,6 +150,37 @@ _STRANGE = [
 ]
 
 
+# One thread waits for a line that never comes, another one takes the first array.
+WAITS = """
+import os, sys, threading, time
+import kohakuvault
+threading.Thread(target=sys.stdin.readline, daemon=True).start()
+time.sleep(0.5)
+kv = kohakuvault.Vault(sys.argv[1]).kv("arrays")
+print(kv["a"].sum(), flush=True)
+os._exit(0)
+"""
+
+
+def test_an_array_is_read_while_somebody_waits_for_a_pipe(tmp_path):
+    path = str(tmp_path / "waits.db")
+    table = KVault(path, table="arrays")
+    table["a"] = np.arange(100.0)
+    table.close()
+    process = subprocess.Popen(
+        [sys.executable, "-c", WAITS, path],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.wait(timeout=60) == 0
+        assert process.stdout.read().strip() == "4950.0"
+    finally:
+        process.kill()
+        process.communicate()
+
+
 def _as_numpy_stores(dtype, values):
     """The bytes of ``values`` as numpy converts them, or the error it raises."""
     if not isinstance(values, (np.ndarray, list, tuple, memoryview)):
