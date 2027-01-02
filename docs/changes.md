@@ -8,6 +8,13 @@
 
 WAL and `synchronous=NORMAL` remain unchanged. Buffered acceptance, committed visibility and power-loss durability are different guarantees. Do not copy a live main database file without its committed WAL state; use a consistent backup.
 
+## New in 1.4.3
+
+- **`import kohakuvault` is faster**: numpy is loaded by the first call that needs it. Opening a file, values that are no arrays, and columns of numbers from and to lists do without it. On the computer it was measured on, the import takes 65 ms instead of 157.
+- Several threads whose first use was an array and a pickle that names numpy could end with a `_DeadlockError` of Python's import. They no longer do.
+- An array that cannot be given back because numpy cannot be loaded raises the error of the import. It came back as bytes.
+- Nothing changes in files or in the interface.
+
 ## New in 1.4.2
 
 - **Python 3.15**, and one wheel for each system instead of one for each Python: it runs on 3.10 and everything newer (`cp310-abi3`). Free-threaded builds of Python are not covered, as before. The Android wheel stays one for Python 3.13.

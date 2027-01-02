@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "kohakuvault"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "ciborium",
  "crossbeam-epoch",
